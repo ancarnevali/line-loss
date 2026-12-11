@@ -2,6 +2,8 @@
 -- substation like the substation, in Power Overload (and so in this mod's
 -- resistance and core-loss ratings)
 require("__PowerOverload__/registry")
+-- (defaults set again in settings-final-fixes from Power Overload's big pole
+-- and substation, which other mods raise)
 PowerOverload.register_pole{name = "line-loss-big-transmission-pole", default = "300MW"}
 PowerOverload.register_pole{name = "line-loss-compact-substation", default = "125MW"}
 
@@ -51,9 +53,9 @@ data:extend{
   },
   {
     type = "bool-setting",
-    name = "line-loss-machine-weighting",
+    name = "line-loss-machine-status",
     setting_type = "runtime-global",
-    default_value = false,
+    default_value = true,
     order = "ca"
   },
   {
@@ -63,6 +65,13 @@ data:extend{
     default_value = "destroy",
     allowed_values = {"destroy", "damage", "fire"},
     order = "cc"
+  },
+  {
+    type = "bool-setting",
+    name = "line-loss-tight-ratings",
+    setting_type = "runtime-global",
+    default_value = false,
+    order = "cd"
   },
   {
     type = "bool-setting",
@@ -91,5 +100,12 @@ data:extend{
     setting_type = "runtime-per-user",
     default_value = true,
     order = "zc"
+  },
+  {
+    type = "bool-setting",
+    name = "line-loss-sim-script-time",
+    setting_type = "runtime-per-user",
+    default_value = false,
+    order = "zd"
   },
 }

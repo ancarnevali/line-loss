@@ -1,4 +1,140 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.4
+Date: 2026-12-11
+  Changes:
+    - Line loss transformers catch up with sudden demand jumps within a few ticks (like Power Overload 2.4's transformers): drained on consecutive ticks, the buffer grows to at least twice what was delivered.
+    - Transformers other mods register with Power Overload (2.4) are tracked like Power Overload's own: measured, in the losses and the Fed by lists, and their output is no longer counted as a generator. They are not converted.
+    - Machines in the supply area of several poles count equally at each of them, instead of entirely at the first pole found.
+    - Pole tooltips also show the rating with tight pole ratings.
+    - Requires Power Overload 2.3.4 or later (fixes a crash with Factorissimo buildings).
+---------------------------------------------------------------------------------------------------
+Version: 0.4.3
+Date: 2026-12-05
+  Features:
+    - "Show as": Solar panels and accumulators, with a combined icon.
+  Changes:
+    - Tight pole ratings: clearer setting description.
+    - Simulation panel: Show draws the network in white and every other wire in black, like Highlight network on map.
+    - Total power loss panel: tooltip removed from Satisfaction.
+    - Line loss's panels are hidden while a pole's electricity overview is open.
+  Bugfixes:
+    - Wires between surfaces (e.g. into Factorissimo buildings) have no line loss.
+    - Plot sources shows the "Show as" icon of Line loss transformers.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.2
+Date: 2026-12-02
+  Features:
+    - /ll-revert-transformers turns every Line loss transformer back into a Power Overload transformer, keeping its wires (e.g. before removing Line loss); /ll-convert-transformers converts them again.
+    - Tight pole ratings (map setting, off by default): a third of Power Overload's default, rounded up to 5 MW, the small pole keeps its own (small pole 10 MW, medium 20 MW, substation 45 MW, big 100 MW, huge 1 GW); line resistance follows them.
+  Bugfixes:
+    - "Show as" also lists modded generators built as electric energy interfaces (e.g. Wind Turbines Relaunched).
+---------------------------------------------------------------------------------------------------
+Version: 0.4.1
+Date: 2026-11-30
+  Major Features:
+    - Power Overload's transformers are replaced by Line loss transformers: those already built are converted automatically (same place, switch state, map colour and wires). Power Overload's transformer can no longer be crafted; blueprints with it build Line loss transformers.
+  Bugfixes:
+    - Line loss transformers are built switched on.
+    - Line loss transformers follow sudden demand jumps within a few ticks instead of about a second, and come back down when demand falls.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.0
+Date: 2026-11-30
+  Major Features:
+    - Line loss transformers are meant to permanently replace Power Overload's transformers, on the path to Line loss becoming standalone. Upgrade your transformers to them.
+  Features:
+    - Line loss transformer: parallel transformers share the load by the DC power flow. Power Overload's transformers upgrade to it.
+    - Line loss transformers have a name, a colour, a "Show as" icon for the electricity overview (e.g. Steam turbine via LLT) and circuit readings and switching. Copy/paste with Shift+click.
+    - Line losses: outage preview (N-1) of the hovered pole.
+  Changes:
+    - Networks view: one colour per transformer-fed network, like Power Overload. Generation networks and colouring by source as toolkit options.
+    - "Feeder" renamed "source" in all texts.
+    - "This network is fed by": icons, same-name sources share a row.
+    - Toolkit: Fed by list only for transformers.
+    - Simulation panel: tooltip on Biggest networks.
+  Bugfixes:
+    - Parallel transformer split no longer drifts (each transformer's power measured on itself).
+    - Core loss only while a transformer passes power.
+    - "This network is fed by" shares sum to 100%.
+    - "Unify power unit" works in the default transformer panel.
+    - Panels can be dragged without stopping at every refresh.
+---------------------------------------------------------------------------------------------------
+Version: 0.3.6
+Date: 2026-11-27
+  Changes:
+    - Higher-quality poles have lower resistance.
+    - Poles without a supply area always count as transmission poles (e.g. floating electric pole with Krastorio 2 and Cargo Ships); fuses count as their pole.
+    - Substations always count as distribution poles and keep their supply area, whatever their rating (e.g. Nexelit substation with Pyanodon).
+    - Transmission poles renamed (e.g. Big transmission pole, Huge transmission fuse); other mods' poles keep their name.
+    - Big electric pole hidden: only the big transmission pole is crafted; big poles already built keep their supply area and give a big transmission pole when mined.
+    - Line losses: marginal loss map, the extra loss per MW drawn at each pole (Line Loss Toolkit).
+---------------------------------------------------------------------------------------------------
+Version: 0.3.5
+Date: 2026-11-26
+  Changes:
+    - Faster cascading blackouts: overloaded poles die right after each solve, and a pole dying triggers a quick re-solve (destroy mode).
+    - Pole loading now includes the power lost on the wires beyond each pole.
+    - Line losses: colour contrast slider (Line Loss Toolkit, per player).
+    - Recipes that use the big electric pole (e.g. other mods' poles) now use the big transmission pole.
+---------------------------------------------------------------------------------------------------
+Version: 0.3.4
+Date: 2026-11-25
+  Changes:
+    - Line loading: colour contrast slider, and adjustable yellow and red limits for % of rating (Line Loss Toolkit, per player).
+    - Pole ratings from 0.3.3: existing installs keep their saved ratings; reset them in the startup settings to get the new defaults.
+---------------------------------------------------------------------------------------------------
+Version: 0.3.3
+Date: 2026-11-25
+  Changes:
+    - Poles rated above the big pole (huge pole, fuses, modded poles) default to 1/3 of Power Overload's rating (2/3 with K2/Py).
+---------------------------------------------------------------------------------------------------
+Version: 0.3.2
+Date: 2026-11-25
+  Changes:
+    - Added compatibility for modded generators (e.g. Wind Turbines Relaunched): if they are built as electric-energy-interfaces, they are counted as generators by Line loss.
+---------------------------------------------------------------------------------------------------
+Version: 0.3.1
+Date: 2026-11-25
+  Changes:
+    - Machine loads always placed per pole by their live draw; machine weighting setting removed.
+    - Idle machines weigh only their drain (setting "Weight machines by their working status", on).
+    - Power loss in network: line loss and transformer losses always shown.
+    - "Highlight network on map" moved into the Power loss in network panel.
+    - Power loss in network: power production capacity row; hover it, or "from generators", for the generators by type.
+    - Pole ratings follow Power Overload's defaults (e.g. Krastorio 2); huge pole 10/3 of the big pole, no longer locked.
+---------------------------------------------------------------------------------------------------
+Version: 0.3.0
+Date: 2026-11-24
+  Changes:
+    - Every network gets a full Kirchhoff solve; losses grow with power on every wire. Balance change.
+    - Topology cached per network, rebuilt when wires change and every 60 s.
+    - Removed the distribution model setting and the transmission/distribution network split.
+    - Networks view: every pole in the colour of its main source; removed "Plot network types".
+    - Total power loss panel: one line loss row; network panel works on any pole.
+    - Power loss in network: "Highlight network on map" draws it in white, every other wire in black.
+    - Simulation panel: the three biggest networks (nodes, poles), each with a Show button.
+    - Fixed: networks fed only by lightning rods or accumulators not simulated until they had produced.
+    - Simulation panel: script time is now an opt-in per player setting.
+---------------------------------------------------------------------------------------------------
+Version: 0.2.5
+Date: 2026-11-19
+  Changes:
+    - Generators pay the line loss on their routes. Balance change.
+    - Lightning rods, collectors and accumulators count as generators.
+    - Networks with no transformer (e.g. Fulgora islands) are now simulated.
+    - Total power loss panel: generation networks merged into distribution.
+    - Networks view and distribution panel: generator-fed poles shown.
+---------------------------------------------------------------------------------------------------
+Version: 0.2.4
+Date: 2026-11-19
+  Changes:
+    - Total power loss panel: capacity, peak and satisfaction; breakdowns by generator type in tooltips.
+    - New Power loss in distribution network panel, for the hovered distribution pole.
+    - New Line Loss Toolkit: panel and plot ticks, remembered per view; each view's options under its own heading.
+    - Plot feeders: also for a hovered pole.
+    - Line losses view option: show loss as % of power carried.
+    - Alerts for poles at 90% of their rating or more.
+    - Removed the Line loading (% of rating) shortcut: tick "Show loading as % of rating" instead.
+---------------------------------------------------------------------------------------------------
 Version: 0.2.3
 Date: 2026-11-18
   Changes:

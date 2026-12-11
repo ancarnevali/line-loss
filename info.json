@@ -1,13 +1,13 @@
 {
   "name": "line-loss",
-  "version": "0.2.3",
+  "version": "0.4.4",
   "title": "Line loss",
   "author": "Antonio Carnevali",
-  "description": "Add-on for Power Overload. Power is lost along the wires between transformers, depending on distance, pole type and load.",
+  "description": "Electric grid power is lost along the wires, depending on distance, pole type and the power carried. DC power flow simulation. Optimise your electric grid!",
   "factorio_version": "2.1",
   "dependencies": [
     "base >= 2.1.0",
-    "PowerOverload >= 2.3.3",
+    "PowerOverload >= 2.3.4",
     "? EnergyCategory"
   ]
 }

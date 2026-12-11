@@ -45,6 +45,13 @@ local line_consumer = consumer("line-loss-line-consumer")
 line_consumer.icons = {{icon = "__base__/graphics/icons/big-electric-pole.png", icon_size = 64}}
 line_consumer.icon = nil
 
+-- "Line loss" is also placed on the real surface, under a pole that picks up
+-- generators (generation-loss.lua): not selectable, colliding with nothing
+line_consumer.selectable_in_game = false
+line_consumer.selection_box = nil
+line_consumer.collision_box = {{-0.1, -0.1}, {0.1, 0.1}}
+line_consumer.collision_mask = {layers = {}}
+
 data:extend{
   line_consumer,
   consumer("line-loss-ineff-consumer"),
@@ -77,8 +84,19 @@ local function view(name, icon, order)
   }
 end
 data:extend(view("line-loss-toggle-line-loading", "line-loading", "a"))
-data:extend(view("line-loss-toggle-line-loading-rated", "line-loading-rated", "b"))
 data:extend(view("line-loss-toggle-losses", "losses", "c"))
 data:extend(view("line-loss-toggle-networks", "networks", "d"))
+-- Icon of the overload warnings (a hidden signal; the red signal's icon)
+local red = data.raw["virtual-signal"]["signal-red"]
+data:extend{{
+  type = "virtual-signal",
+  name = "line-loss-overload-warning",
+  icon = red and red.icon or nil,
+  icons = red and red.icons or nil,
+  icon_size = red and red.icon_size or nil,
+  subgroup = red and red.subgroup or "virtual-signal",
+  hidden = true,
+  order = "zz[line-loss]",
+}}
 require("__line-loss__/prototypes/big-transmission-pole")
 require("__line-loss__/prototypes/compact-substation")

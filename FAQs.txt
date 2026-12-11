@@ -1,32 +1,16 @@
 Line loss - Frequently asked questions
 =======================================
 
-# How and why are we separating transmission and distribution networks?
-A: Why: the goal of this mod is to add grid management inspired decision making to Factorio.
+# Why simulate power flow?
+A: The goal of this mod is to add grid management inspired decision making to Factorio.
    Optimising production is fun, but the vanilla way of dealing with the power network breaks my
    immersion. I think there is a small niche of players that feel the same!
-   Simulating electricity flow is outside the scope of vanilla Factorio, and the game engine is
-   not built to handle a full DC power flow simulation over all the poles that are normally placed
-   in a base. As I'd like to include some grid management mechanics, though, like dealing with
-   electric congestion, power flow simulation is necessary to a degree.
-   To do this, I decided to build on top of the great mod Power Overload, which already invites
-   the player to separate distribution and transmission networks, although it doesn't explicitly
-   call them this way. In such an environment, it's much easier to apply a proper electricity flow
-   simulation, limited to the transmission network. On the other hand, distribution networks are
-   handled with a simplified model where each pole is paired with the closest generator or
-   transformer, which supplies energy including some loss contributions (line loss, transformer
-   core loss, and transformer inefficiency). To increase the realism of such a model, the player
-   can opt in to the "machine weighting" option, which steps up the complexity a notch and
-   dispatches energy non-uniformly across the distribution network, according to machine live
-   power demand. In such a model, a distribution network including a cluster of power hungry
-   machines has less line loss if fed by a transformer close to the power hungry machines.
-   Multiple transformers and local power generation can be used too to find the best balance to
-   minimize losses!
-   How: every pole Power Overload rates like a big electric pole or more (300 MW by default) is a
-   transmission pole; every other pole is a distribution pole. A network made only of
-   transmission poles is a transmission network. A network with any distribution pole or
-   generator is a distribution network, and its transmission poles count as distribution poles.
-   Opening the electricity overview shows which kind its network is.
+   Dealing with electric congestion needs a power flow simulation. Line loss builds on the great
+   mod Power Overload, and runs a Kirchhoff solve on every power network: routes, parallel lines,
+   bottlenecks, transformer and generator placement all change what is lost.
+   Poles still come in two kinds: every pole Power Overload rates like a big electric pole or more
+   (300 MW by default) is a transmission pole, with no supply area and a low resistance; every
+   other pole is a distribution pole. Step down to distribution poles through a transformer.
 
 # What is a Kirchhoff solve? Is it more realistic than vanilla, and how can its realism be pushed further?
 A: A Kirchhoff solve is a DC power flow: power plays the current, and each wire's
@@ -38,32 +22,26 @@ A: A Kirchhoff solve is a DC power flow: power plays the current, and each wire'
    Vanilla has no losses at all: a network is one pool, and where power flows does not matter.
    This is more realistic: routes, parallel lines and bottlenecks all change what is lost.
    It could be pushed further: an AC power flow (voltages, phase angles, reactive power), losses
-   from the actual current rather than a load-based share, voltage drop at the end of long lines,
-   and a full solve of distribution networks too. It is not worth pushing further for now: it
+   from the actual current rather than a load-based share, and voltage drop at the end of long
+   lines. It is not worth pushing further for now: it
    costs much more script time, Factorio has no voltages or reactive power to show for it, and
    the gameplay would barely change.
 
-# How exactly does the distribution network work?
-A: Sources are the transformers feeding the network and the poles that pick up generators.
-   A tree search (shortest paths from every source at once, by resistance-weighted distance along
-   copper wires) finds each pole's nearest sources. Each pole's load then goes whole to its
-   nearest source:
-     - its nearest transformer, or
-     - its nearest generators, while they have output left (solar panels with what the daylight
-       gives).
-   A pole is never split between sources; equally near sources take turns. A transformer drawing
-   from the network takes from its nearest generators first, then from its nearest transformer.
-   Power travels to each pole along its shortest path.
-   How much load each pole carries depends on "Weight machines by their live load in distribution
-   networks":
-     Off (default): the network's machine load is spread evenly over all its distribution poles;
-       each pole's share travels to it along its shortest path. This means a pole next to a
-       transformer inputting power into the distribution network carries more power than one at
-       the edge of the network.
-     On: each pole carries the machines in its supply area, weighted by their live power draw; a
-       machine covered by two poles counts half on each. Each pole's share still travels to it
-       along its shortest path, so power hungry machines far from transformers cost more, idle
-       ones almost nothing. Costs an entity search per pole when the network changes.
+# What goes into the solve?
+A: Each network is a set of nodes (poles and the hidden transformer interfaces) and wires.
+   Power enters at:
+     - transformer outputs, with what they deliver,
+     - generators, with what each type actually sends out (statistics), spread over its poles by
+       rated output: solar panels with what the daylight gives, lightning rods, collectors and
+       discharging accumulators included.
+   Power leaves at:
+     - transformer inputs, with what they pass on plus their inefficiency,
+     - machines, their network's consumption spread evenly over its poles with a supply area,
+     - charging accumulators, at their poles.
+   Core loss is constant, so it stays out of the flows.
+   The solve is exact: a sparse Cholesky factor of the network matrix, built once when the wires
+   change, then reused every 5 s. Networks whose factor would be too big fall back to an iterative
+   solve. Each wire's loss is charged to the sources whose power travels it, in proportion.
 
 # How are losses worked out?
 A: T = transformer. Each "->" line is the hidden consumer that draws that loss, and the network it
@@ -73,16 +51,15 @@ A: T = transformer. Each "->" line is the hidden consumer that draws that loss, 
         |
         v
    Generator network
-        |    line loss on the wires to T gen, per tile x distance
-        |    -> T gen's "Line loss", on the generator network
+        |    line loss, grows with power (Kirchhoff solve)
+        |    -> "Line loss" at the generators, on the generator network
         v
    T gen
         |    inefficiency + core loss
         |    -> T gen's "Transformer losses", on the transmission network
         v
    Transmission network
-        |    line loss, grows with power; power spreads over the whole
-        |    network by pole resistance (Kirchhoff solve)
+        |    line loss, grows with power (Kirchhoff solve)
         |    -> T gen's "Line loss", on the transmission network
         v
    T distr
@@ -90,15 +67,18 @@ A: T = transformer. Each "->" line is the hidden consumer that draws that loss, 
         |    -> T distr's "Transformer losses", on the distribution network
         v
    Distribution network
-        |    line loss, per tile x distance to each pole's nearest source
-        |    -> T distr's "Line loss", on the distribution network
+        |    line loss, grows with power (Kirchhoff solve)
+        |    -> T distr's "Line loss" (and generators' on it), on the distribution network
         v
    Machines
+
+   Each wire loses: power carried x per tile share (0.025%) x resistance-weighted length
+   x (0.1 + 0.9 x power carried / a quarter of the weaker pole's rating), at most 95%.
 
 # What resistance are we assigning to each pole?
 A: Each pole has a resistance per tile of wire, from its Power Overload rating:
      r = sqrt(300 MW / pole rating)
-   With Power Overload's default ratings (the huge pole is locked at 1 GW by Line loss):
+   With Power Overload's default ratings (Line loss sets the huge pole to 10/3 of the big pole):
      Pole                        Rating    Resistance
      Huge electric pole          1 GW      0.55
      Big electric pole           300 MW    1
@@ -110,10 +90,10 @@ A: Each pole has a resistance per tile of wire, from its Power Overload rating:
    rating. A wire between poles A and B costs length x (r_A + r_B) / 2. Each pole's tooltip
    shows its "Line resistance".
 
-# How can I lower line loss in a transmission network?
+# How can I lower line loss on transmission lines?
 A: - Keep wires lightly loaded: the share a wire loses grows with the power it carries. 100 tiles
-     of big poles lose 0.55% at 10 MW, 2.5% at 75 MW and 9.25% at 300 MW. The "Line loading
-     (% of rating)" view shows yellow above 60% and red above 80%.
+     of big poles lose 0.55% at 10 MW, 2.5% at 75 MW and 9.25% at 300 MW. The Line loading view
+     with "Show loading as % of rating" ticked shows yellow above 60% and red above 80%.
    - Build parallel lines: power splits between them, and two lines sharing a load lose about half
      of what one line carrying it all would.
    - Bypass bottlenecks: in one test layout, a bypass around a single busy line cut the feeding
@@ -121,45 +101,43 @@ A: - Keep wires lightly loaded: the share a wire loses grows with the power it c
    - Use huge poles for bulk power: about half a big pole's resistance and over three times its
      rating. 100 tiles of huge poles lose 1.6% at 300 MW and 5.1% at 1 GW.
    - Keep routes short, and step up close to the generators.
-   - Keep distribution poles out: a single medium pole wired into a transmission line turns the
-     whole network into distribution.
+   - Keep distribution poles out: wires from a transmission pole straight to a distribution pole
+     pay the mixed wire penalty.
    - Use the "Line losses" view to find the wires losing the most power.
 
 # How can I lower line loss in a distribution network?
 A: - Put the transformer in the middle of the load: a 9 x 9 block of medium poles 7 tiles apart,
-     40.5 MW of machines, loses 3.3% fed at a corner and 1.9% fed at the centre.
+     40.5 MW of machines, loses 1.5% fed at a corner and 0.55% fed at the centre.
    - Feed large networks from several sides: the same block fed from two opposite corners loses
-     2.1%.
-   - Use lower-resistance poles for trunks: 100 tiles lose 3.9% on substations or compact
-     substations, 5.6% on medium poles and 13.7% on small poles.
+     0.7%.
+   - Use lower-resistance poles for trunks: 100 tiles at a quarter of their rating lose 3.9% on
+     substations, 5.6% on medium poles and 13.7% on small poles; at a tenth, 1.8%, 2.6%, 6.3%.
    - Keep distribution networks small: step down close to the consumers instead of running long
      distribution lines. Every extra transformer costs inefficiency and core loss, though.
    - Put local generation (e.g. solar) next to hungry machines far from the transformers.
-   - With machine weighting on, keep power hungry machines close to the transformers.
    - Use the "Line losses" view to find the wires losing the most power.
 
 # Are there new map modes to visualise the Line loss model?
-A: Four shortcuts, one view at a time, all drawn on the map:
+A: Three shortcuts, one view at a time, all drawn on the map:
      Line loading: power on each wire, green to red up to the busiest.
-     Line loading (% of rating): power on each wire against its weaker pole's rating, yellow
-       above 60%, red above 80%.
      Line losses: power lost on each wire, green to red across all wires on the surface.
-       Diamonds show each transformer's total upstream loss. Opens the Total power loss panel:
-       power generated on the surface, delivered to machines, and every loss.
-     Networks: transmission networks in white; in distribution networks, each pole in the colour
-       of the transformer feeding it. Tick "Network types" for distribution networks in blue.
-   With any view on, the Line loss options panel can mark what feeds a transformer: tick "Show
-   feeders" and hover or open it. Wires straight from a transmission pole to a distribution pole
-   are dashed.
+       Diamonds show each transformer's total upstream loss.
+     Networks: each pole in the colour of the transformer or generators sending it the most
+       power.
+   With any view on, the Line Loss Toolkit offers these ticks, remembered for each view:
+     Total power loss on (surface): power generated, delivered to machines, and every loss.
+     Power loss in network: the network of the pole hovered last; tick
+       Highlight network on map to draw it in white, every other wire in black.
+     Plot feeders: marks what feeds the transformer or the network of the pole you hover.
+   and, under the options of the view on:
+     Line loading mapview options: Show loading as % of rating, each wire against the weaker of
+       its two poles, yellow above 60%, red above 80%.
+     Line losses mapview options: Show loss as % of power carried, each wire by the share of its
+       power lost on it.
+   Wires straight from a transmission pole to a distribution pole are dashed.
 
 # What is not modelled?
-A: - Inside a distribution network, power from a source follows its shortest path; loops do not
-     share the load.
-   - Machines are not placed exactly: with machine weighting off their load is spread evenly over
-     the poles; with it on, each machine counts at the poles covering it, with the average draw
-     of its machine type.
-   - Power from generators that reaches machines without passing a transformer is not charged:
-     losses are always paid by a transformer.
+A: - Machines are not placed exactly: their load is spread evenly over the poles.
    - Voltages, reactive power and voltage drop (see the Kirchhoff question).
    - Power Overload's high- and low-priority transformers are hidden.
 

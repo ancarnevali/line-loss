@@ -7,11 +7,37 @@ local REFERENCE_POLE = "big-electric-pole"
 
 local ratings = {}
 
+-- "Tight pole ratings" (map setting): ratings low enough that lines run near
+-- them: a third of Power Overload's default rating (not the startup setting),
+-- up to the next 5 MW; the small pole keeps its default (base game: small 10,
+-- medium 20, substation 45, big 100 MW, huge 1 GW). Line loss's big transmission
+-- pole and compact substation as the big pole and the substation; fuses follow
+-- their pole. Resistance follows them too (r = sqrt(big / pole)).
+local TIGHT_AS = {["line-loss-big-transmission-pole"] = "big-electric-pole", ["line-loss-compact-substation"] = "substation"}
+local MW = 1e6
+
+local function make_tight(shared, mods, rating, fuse_to_pole)
+  local defaults = {}
+  local ok, names = pcall(shared.get_pole_names, mods)
+  for name, value in pairs(ok and names or {}) do
+    local okp, watts = pcall(shared.validate_and_parse_energy, value, true)
+    if okp and type(watts) == "number" and watts > 0 then defaults[name] = watts end
+  end
+  return function(prototype_name)
+    local name = fuse_to_pole[prototype_name] or prototype_name
+    if string.sub(name, 1, 12) == "po-interface" then return rating(prototype_name) end  -- not a line
+    local w = defaults[TIGHT_AS[name] or name] or rating(prototype_name)
+    if not w then return nil end
+    if name == "small-electric-pole" then return w end
+    return math.max(5, math.ceil(w / MW / 3 / 5 - 1e-9) * 5) * MW
+  end
+end
+
 ---@param shared table   Power Overload's shared.lua
 ---@param startup table  settings.startup
 ---@param mods table     mods (data stage) or script.active_mods (control stage)
 ---@return fun(prototype_name: string): number?  resistance per tile (big pole = 1), nil if unrated
-function ratings.make_resistance_lookup(shared, startup, mods)
+function ratings.make_resistance_lookup(shared, startup, mods, tight)
   local aliases = (shared.get_pole_aliases and shared.get_pole_aliases()) or {}
   -- A fuse is the same line as its pole, so it uses its pole's rating rather
   -- than its own (fuses are rated lower so that they blow first).
@@ -33,6 +59,8 @@ function ratings.make_resistance_lookup(shared, startup, mods)
   end
 
   ratings.last_rating = rating  -- raw W lookup, see make_rating_lookup
+  ratings.fuse_to_pole = fuse_to_pole  -- fuse prototype -> its pole's prototype
+  if tight then rating = make_tight(shared, mods, rating, fuse_to_pole) end
   local reference = rating(REFERENCE_POLE)
   local cache = {}
   return function(prototype_name)
@@ -49,11 +77,12 @@ function ratings.make_resistance_lookup(shared, startup, mods)
 end
 
 -- Rated power (W, normal quality) of a pole prototype, from Power Overload's
--- settings; fuses use their pole's rating. nil if unrated.
+-- settings (or the tight ratings); fuses use their pole's rating. nil if unrated.
 ---@return fun(prototype_name: string): number?
-function ratings.make_rating_lookup(shared, startup, mods)
+function ratings.make_rating_lookup(shared, startup, mods, tight)
   ratings.make_resistance_lookup(shared, startup, mods)
   local rating = ratings.last_rating
+  if tight then rating = make_tight(shared, mods, rating, ratings.fuse_to_pole) end
   local cache = {}
   return function(prototype_name)
     local w = cache[prototype_name]

@@ -2,9 +2,8 @@
 -- like Power Overload's own transformer panel):
 -- A segment is the wires between two transformers, or between the
 -- generators and a transformer.
---   Opener (a short list): "feed nearest consumers first" on/off, machine
---     weighting on/off, and what feeds this transformer (n transformers or
---     n generators) at what average resistance-weighted distance
+--   Opener: what feeds this
+--     transformer (n transformers or n generators)
 --   Upstream (shares of the power generated for this transformer), laid out
 --     like Downstream: generated for it; minus lines, inefficiency and core
 --     loss of every segment and transformer on the way; equals power
@@ -94,7 +93,7 @@ local function fill(frame, entity, player)
   local s = storage.settings
   local draw, out = parts.p_draw or 0, parts.p_deliv or 0
   -- One unit for the whole panel: the one that suits its largest figure
-  local largest = math.max(draw, out, parts.gen_burn or 0)
+  local largest = math.max(draw, out)
   local total_up, up_line, up_ineff, up_core
   if s.enabled then total_up, up_line, up_ineff, up_core = get_cumulative_upstream_loss(entity.unit_number) end
   if total_up and total_up < 1 then largest = math.max(largest, draw / (1 - total_up)) end
@@ -104,7 +103,6 @@ local function fill(frame, entity, player)
   -- Default view (per-player setting off): the two totals only
   local detailed = player.mod_settings["line-loss-detailed-panel"]
   if not (detailed and detailed.value) then
-    panel_unit = nil
     header(content, {"line-loss-panel.section-in"})
     if total_up and total_up < 1 then
       local generated = draw / (1 - total_up)
@@ -129,13 +127,11 @@ local function fill(frame, entity, player)
   end
 
   if s.enabled then
-    -- Opener: machine weighting, then what feeds this transformer
-    local function state(on) return {"line-loss-panel.state-" .. (on and "on" or "off")} end
-    row(content, {"line-loss-panel.opener-weighting", state(s.machine_weighting)})
-    local kind, n, d = get_feeder_summary(entity.unit_number)
+    -- Opener: what feeds this transformer
+    local kind, n = get_feeder_summary(entity.unit_number)
     local fed
     if kind then
-      fed = {"line-loss-panel.fed-by-" .. kind .. (n == 1 and "-one" or ""), n, string.format("%d", math.floor((d or 0) + 0.5))}
+      fed = {"line-loss-panel.fed-by-" .. kind .. (n == 1 and "-one" or ""), n}
     else
       fed = {"line-loss-panel.fed-by-unknown"}
     end
@@ -159,9 +155,7 @@ local function fill(frame, entity, player)
         {"line-loss-panel.total-loss-up-tooltip", format(generated * total), format(draw)}))
     end
     local loss_in = get_upstream_line_loss(entity.unit_number)
-    if loss_in and (parts.gen_burn or 0) > 0 then
-      row(content, {"line-loss-panel.incoming-gen", percent(loss_in), format(parts.gen_burn)}, {"line-loss-panel.incoming-gen-tooltip"})
-    elseif loss_in then
+    if loss_in then
       row(content, {"line-loss-panel.incoming", percent(loss_in)}, {"line-loss-panel.incoming-tooltip"})
     else
       row(content, {"line-loss-panel.incoming-none"}, {"line-loss-panel.incoming-tooltip"})
@@ -217,6 +211,57 @@ local function open_panel(player, entity)
       names = TRANSFORMER_NAME_LIST,
     },
   }
+  local named = storage.transformers[entity.unit_number]
+  if named and named.ll then                 -- Line loss transformer: its name, editable
+    local row = frame.add{type = "flow", direction = "horizontal"}
+    row.style.vertical_align = "center"
+    row.add{type = "label", caption = {"line-loss-panel.name"}}
+    local field = row.add{type = "textfield", name = "line-loss-rename", text = named.name or "",
+      tags = {line_loss_rename = entity.unit_number}}
+    field.style.width = 200
+    -- its colour (Networks view): RGB sliders like the game's colour pickers
+    local c = transformer_colour(entity.unit_number) or {r = 1, g = 1, b = 1}
+    local box = frame.add{type = "flow", name = "line-loss-colour", direction = "vertical"}
+    local head = box.add{type = "flow", direction = "horizontal"}
+    head.add{type = "label", caption = {"line-loss-panel.colour"}}
+    head.style.vertical_align = "center"
+    local bar = head.add{type = "progressbar", name = "preview", value = 1}   -- a line in the colour, like PO's
+    bar.style.color = {r = c.r, g = c.g, b = c.b}
+    bar.style.horizontally_stretchable = true
+    for _, ch in ipairs({"r", "g", "b"}) do
+      local row = box.add{type = "flow", direction = "horizontal"}
+      row.style.vertical_align = "center"
+      row.add{type = "label", caption = string.upper(ch)}.style.width = 14
+      row.add{type = "slider", minimum_value = 0, maximum_value = 255, value_step = 1, value = math.floor(c[ch] * 255 + 0.5),
+        tags = {line_loss_colour = entity.unit_number, channel = ch}}
+      row.add{type = "label", name = "channel_value", caption = tostring(math.floor(c[ch] * 255 + 0.5))}.style.width = 28
+    end
+    -- "Show as" in the electricity overview
+    local sources = ll_show_as_sources()
+    if #sources > 0 then
+      local items, selected = {{"entity-name.line-loss-transformer"}}, 1
+      for i, src in ipairs(sources) do
+        local proto = prototypes.entity[src]
+        items[i + 1] = {"", "[entity=" .. ll_show_as_icon(src) .. "] ",
+          proto and proto.localised_name or {"line-loss-show-as." .. src}}
+        if named.show_as == src then selected = i + 1 end
+      end
+      local as_row = frame.add{type = "flow", direction = "horizontal"}
+      as_row.style.vertical_align = "center"
+      as_row.add{type = "label", caption = {"line-loss-panel.show-as"}, tooltip = {"line-loss-panel.show-as-tooltip"}}
+      as_row.add{type = "drop-down", items = items, selected_index = selected, tooltip = {"line-loss-panel.show-as-tooltip"},
+        tags = {line_loss_show_as = entity.unit_number}}
+    end
+    -- circuit readings: the signal for each, changeable (only once it is on a circuit network)
+    local sig_row = frame.add{type = "flow", direction = "horizontal", visible = ll_on_circuit(named)}
+    sig_row.style.vertical_align = "center"
+    sig_row.add{type = "label", caption = {"line-loss-panel.signals"}}
+    for i = 1, #LL_READINGS do
+      local b = sig_row.add{type = "choose-elem-button", elem_type = "signal",
+        tooltip = {"line-loss-panel.signal-" .. i}, tags = {line_loss_signal = entity.unit_number, slot = i}}
+      b.elem_value = ll_reading_signal(named, i)
+    end
+  end
   frame.add{type = "frame", name = "content", style = "inside_shallow_frame_with_padding", direction = "vertical"}
   fill(frame, entity, player)
   -- Hover information: not part of the refreshed content
