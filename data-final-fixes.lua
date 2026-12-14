@@ -345,6 +345,91 @@ do
         end
       end
     end
+    -- Tiers (0.4.6): Small (this one, 50 MW), Medium (300 MW) and Big (1 GW)
+    -- transformers, each with its own rating, tint and recipe (cost: the tier's multiple of the small recipe);
+    -- upgrade chain small → medium → large
+    local tiers = require("__line-loss__/scripts/tiers")
+    local scale = tiers.scale(shared, mods)
+    local function tint_sprites(t, tint)
+      if type(t) ~= "table" then return end
+      if t.filename or t.filenames then
+        if not t.draw_as_shadow and not t.draw_as_light and not t.draw_as_glow then t.tint = tint end
+      end
+      for _, v in pairs(t) do if type(v) == "table" then tint_sprites(v, tint) end end
+    end
+    local function tier_icons(tint)
+      return {{icon = "__PowerOverload__/graphics/icons/transformer.png", icon_size = 64, tint = tint}}
+    end
+    local function rating_field(name)
+      local values = {}
+      for qname, q in pairs(raw.quality or {}) do
+        if not q.hidden or qname == "normal" then
+          values[qname] = mw(tiers.rating(name, scale, 1 + 0.3 * (q.level or 0)))
+        end
+      end
+      return {name = {"description.line-loss-transformer-rating"}, value = mw(tiers.rating(name, scale, 1)),
+        quality_values = values, order = 10}
+    end
+    local function scaled(ingredients, factor)
+      local out = {}
+      for _, ing in pairs(ingredients or {}) do
+        local c = table.deepcopy(ing)
+        local amount = c.amount or c[2] or 1
+        amount = math.max(1, math.floor(amount * factor + 0.5))
+        if c.amount then c.amount = amount else c[2] = amount end
+        out[#out + 1] = c
+      end
+      return out
+    end
+    local base_ingredients = table.deepcopy(recipe.ingredients)
+    local pristine = {table.deepcopy(entity), table.deepcopy(item), table.deepcopy(recipe)}
+    local previous
+    for _, tier in ipairs(tiers.list) do
+      local e, it, r
+      if tier.name == NAME then
+        e, it, r = entity, item, recipe
+      else
+        e, it, r = table.deepcopy(pristine[1]), table.deepcopy(pristine[2]), table.deepcopy(pristine[3])
+        e.name, it.name, r.name = tier.name, tier.name, tier.name
+        e.minable.result = tier.name
+        e.placeable_by = {item = tier.name, count = 1}
+        it.place_result = tier.name
+        it.order = item.order .. "-" .. tier.index
+        r.results = {{type = "item", name = tier.name, amount = 1}}
+        -- the tier's multiple of the small recipe (0.4.13: x1 / x6 / x12)
+        r.ingredients = scaled(base_ingredients, tier.cost)
+        for _, x in pairs({e, it}) do
+          x.localised_name = {"entity-name." .. tier.name}
+          x.localised_description = {"entity-description." .. tier.name}
+        end
+        r.localised_name = {"entity-name." .. tier.name}
+        data:extend{e, it, r}
+      end
+      tint_sprites(e.power_on_animation, tier.tint)
+      e.icons, it.icons = tier_icons(tier.tint), tier_icons(tier.tint)
+      e.custom_tooltip_fields = e.custom_tooltip_fields or {}
+      table.insert(e.custom_tooltip_fields, rating_field(tier.name))
+      e.fast_replaceable_group = "transformer"
+      if previous then previous.next_upgrade = tier.name end
+      previous = e
+    end
+    -- unlocks: Power transformer with Electric energy distribution 2, Grid transformer
+    -- with Power Overload's huge pole (else with the Power transformer)
+    local function unlock(tech, recipe_name)
+      local t = raw.technology[tech]
+      if not t then return false end
+      t.effects = t.effects or {}
+      table.insert(t.effects, {type = "unlock-recipe", recipe = recipe_name})
+      return true
+    end
+    if not unlock("electric-energy-distribution-2", "line-loss-power-transformer") then
+      raw.recipe["line-loss-power-transformer"].enabled = true
+    end
+    if not unlock("po-electric-energy-distribution-3", "line-loss-grid-transformer") then
+      if not unlock("electric-energy-distribution-2", "line-loss-grid-transformer") then
+        raw.recipe["line-loss-grid-transformer"].enabled = true
+      end
+    end
     -- the upgrade planner turns PO's transformers into this one
     -- (only where it mines into a visible item: Factorio forbids next_upgrade otherwise,
     -- e.g. PO's -high / -low variants)
@@ -393,3 +478,4 @@ do
     end
   end
 end
+require("__line-loss__/prototypes/tips")

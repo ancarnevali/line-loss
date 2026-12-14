@@ -14,17 +14,21 @@ require("__line-loss__/scripts/marginal-loss")
 require("__line-loss__/scripts/line-loading")
 require("__line-loss__/scripts/transformer-panel")
 require("__line-loss__/scripts/migrations")
+require("__line-loss__/scripts/tips")
+require("__line-loss__/scripts/remote-api")
 
 -- Settings -----------------------------------------------------------------------
 
 local function read_settings()
   local global = settings.global
+  local no_load, copper = LL_TIERS.loss_shares(global["line-loss-min-loss"].value / 100,
+    global["line-loss-rated-loss"].value / 100)
   local po_efficiency = global["power-overload-transformer-efficiency"]
   storage.settings = {
     enabled = global["line-loss-enabled"].value,
     per_tile = global["line-loss-per-tile"].value,
-    efficiency = global["line-loss-transformer-efficiency"].value,
-    no_load = global["line-loss-no-load"].value / 100,
+    copper = copper,                     -- load loss at rated load (from the two settings)
+    no_load = no_load,                   -- no-load loss, share of the rating
     mixed = global["line-loss-mixed-wires"].value,
     machine_status = global["line-loss-machine-status"].value,
     pole_overload = global["line-loss-pole-overload"].value,
@@ -32,6 +36,7 @@ local function read_settings()
     po_efficiency = po_efficiency and po_efficiency.value or 1,
   }
 end
+line_loss_read_settings = read_settings      -- (tips: settings reset in a simulation)
 
 script.on_event(defines.events.on_runtime_mod_setting_changed, function(event)
   local name = event.setting
@@ -95,9 +100,10 @@ local function on_entity_changed(event, removed)
     wire_graph_pole_changed(entity)
     wire_graph_mark(entity, known)
   elseif entity.type ~= "entity-ghost" and line_loss_search.is_generator(entity) then
-    -- generators are sources at the poles picking them up: topology rebuilt;
-    -- a new one may make its network worth solving
-    storage.wire_graph_rev = (storage.wire_graph_rev or 0) + 1
+    -- generators are sources at the poles picking them up: topology rebuilt (at
+    -- most every 20 s for them, solve.lua); a new one may make its network worth
+    -- solving
+    storage.ll_gens_changed = true
     if not removed then wire_graph_mark_near(entity) end
   end
 end
@@ -131,19 +137,31 @@ end)
 
 -- Tick -------------------------------------------------------------------------------
 
-script.on_event(defines.events.on_tick, function(event)
+local function on_tick(event)
   local tick = event.tick
   update_wire_graph(tick)
   update_transformers(tick)
   ll_convert_tick()
   kirchhoff_update(tick)
+  if storage.ll_tips then tips_tick(tick) end
   update_grid_diagram(tick)
   update_hover(tick)
   update_line_loading(tick)
   update_transformer_panels(tick)
   update_generation_losses(tick)
   loss_summary_on_tick(tick)
-end)
+end
+
+-- Plain, or wrapped in a profiler while a recording asks for time usage
+-- (storage.ll_profiling, set through the remote interface). Chosen again on load from
+-- the save, so every machine registers the same handler.
+function line_loss_register_tick()
+  local handler = on_tick
+  if storage.ll_profiling then handler = line_loss_profiled(on_tick) end
+  script.on_event(defines.events.on_tick, handler)
+end
+script.on_event(defines.events.on_tick, on_tick)
+script.on_load(line_loss_register_tick)
 
 -- Line loss's floating panels: hidden while a pole's electricity overview is open
 -- (mods' panels are always drawn above the game's windows)
@@ -277,19 +295,6 @@ script.on_event(defines.events.on_gui_click, function(event)
     if element.valid then line_loading_on_click(element, player) end
   end
 end)
-
--- Read-only interface for test tools (line-loss-testbench)
-remote.add_interface("line-loss", {
-  -- {["a:b"] = {a, b, w, lost}} per wire (pole unit numbers), from the last solve; nil before it
-  wire_loads = function() return kirchhoff_wire_loads() end,
-  -- a transformer's losses: downstream, upstream (last segment), delivered and drawn power
-  transformer = function(unit)
-    local parts = storage.transformers[unit]
-    if not parts then return nil end
-    return {down = 1 - get_line_factor(parts), up = get_upstream_line_loss(unit),
-      deliv = parts.p_deliv, draw = parts.p_draw}
-  end,
-})
 
 
 -- Commands --------------------------------------------------------------------------

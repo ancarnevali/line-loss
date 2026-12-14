@@ -129,7 +129,7 @@ function topo_stages.gens(job, budget)
     used = used + 1
     if cls[unit] == "P" and nd and (nd.reach or 0) > 0 and nd.e and nd.e.valid then
       used = used + 39         -- an area search: at most about 50 a tick
-      local w, sol, lightning, surface, name, top, count, cap = 0, 0, 0, nil, nil, -1, {}, {}
+      local w, sol, lightning, surface, name, top, count, cap, gen_cap = 0, 0, 0, nil, nil, -1, {}, {}, {}
       local lightning_names = {}
       local acc_out, acc_in, acc_names, top_acc = 0, 0, {}, nil
       for _, g in pairs(line_loss_search.generators_near(nd.e, nd.reach)) do
@@ -156,7 +156,8 @@ function topo_stages.gens(job, budget)
           surface = g.surface.index
           if not is_acc and rated > top then name, top = g.name, rated end   -- its biggest generator (map icon)
           count[g.name] = (count[g.name] or 0) + 1           -- generators by type (Feeders panel)
-          cap[g.name] = (cap[g.name] or 0) + rated           -- rated output by type (summary panel)
+          cap[g.name] = (cap[g.name] or 0) + rated           -- rated output by type, accumulators too (the solve)
+          if not is_acc then gen_cap[g.name] = (gen_cap[g.name] or 0) + rated end   -- generation capacity (panels)
         end
       end
       if w + sol + lightning + acc_out + acc_in > 0 then
@@ -166,7 +167,7 @@ function topo_stages.gens(job, budget)
         table.sort(cap_list, function(x, y) return x[1] < y[1] end)
         t.gen_at[unit] = {w = w, s = sol, l = lightning, ln = lightning > 0 and lightning_names or nil,
           a = acc_out, ai = acc_in, an = (acc_out + acc_in) > 0 and acc_names or nil,
-          surface = surface, name = name or top_acc, count = count, cap = cap, cap_list = cap_list}
+          surface = surface, name = name or top_acc, count = count, gen_cap = gen_cap, cap_list = cap_list}
       end
       do
         local names = machine_names(t, nd.e)
@@ -197,7 +198,9 @@ function topo_stages.gens(job, budget)
       if machines then
         local counts = {}
         for _, m in ipairs(machines) do
-          counts[m.name] = (counts[m.name] or 0) + 1 / (t.mcov[m.unit_number] or 1)
+          if m.valid then   -- destroyed since its pole's search (the stage runs over several ticks)
+            counts[m.name] = (counts[m.name] or 0) + 1 / (t.mcov[m.unit_number] or 1)
+          end
         end
         local list = {}
         for mname, k in pairs(counts) do list[#list + 1] = {mname, k} end

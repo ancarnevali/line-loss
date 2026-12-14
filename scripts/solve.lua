@@ -33,13 +33,14 @@ local QUICK_GAP = 60         -- quick re-solve after an overloaded pole died: at
 local START = 13              -- tick in the period a refresh starts
 local FLOOR = 0.1             -- share of the plain per-tile loss a wire has at any load
 local REBUILD_EVERY = 3600    -- also rebuilt on wire changes
+local GEN_REBUILD = 1200      -- generators built or removed: rebuilt at most this often
 local WORK = 2000             -- units per tick
 local CG_MAX = 300
 local CG_TOL = 1e-6
 local LINE_LOSS_MAX = 0.95    -- the line keeps at least 5% of the power
 -- Layout of the saved topology and job: a save made by an older build may hold
 -- them in another shape (mid-refresh, too), so they are dropped and rebuilt
-local FORMAT = 5     -- 5 (0.4.4): machines shared between poles (topo.mcov)
+local FORMAT = 6     -- 5 (0.4.4): machines shared between poles (topo.mcov); 6 (0.4.9): gen_cap
 
 local function kstate()
   storage.kirchhoff = storage.kirchhoff or {V = {}}
@@ -68,17 +69,6 @@ local function add_wire(wire_loads, a, b, w, lost, key)
   end
 end
 
-local function apply(net, v, out)   -- (net: a network, or its core)
-  local n, ea, eb, eg = #net.nodes, net.ea, net.eb, net.eg
-  for i = 1, n do out[i] = 0 end
-  for k = 1, #ea do
-    local i, j = ea[k], eb[k]
-    local d = eg[k] * (v[i] - v[j])
-    out[i] = out[i] + d
-    out[j] = out[j] - d
-  end
-end
-
 -- Machine loads -----------------------------------------------------------------
 -- Each pole carries the machines in its supply area (counted at the topology
 -- rebuild). A machine type's live weight is its consumption on the network
@@ -102,6 +92,7 @@ end
 
 -- Statuses that draw full power; no status (lamps, ...) counts as working
 local WORKING
+local function status_of(m) return m.status end
 local function working(m)
   if not WORKING then
     WORKING = {}
@@ -111,7 +102,7 @@ local function working(m)
     end
   end
   if not m.valid then return false end
-  local ok, status = pcall(function() return m.status end)
+  local ok, status = pcall(status_of, m)
   return not ok or status == nil or WORKING[status] == true
 end
 
@@ -326,6 +317,9 @@ function solve_stages.next_net(job)
   end
 end
 
+-- true for a real number (not NaN, not ±inf)
+function is_finite(v) return v == v and v ~= math.huge and v ~= -math.huge end
+
 local function apply(net, v, out)   -- (net: a network's core)
   local n, ea, eb, eg = #net.nodes, net.ea, net.eb, net.eg
   for i = 1, n do out[i] = 0 end
@@ -335,6 +329,46 @@ local function apply(net, v, out)   -- (net: a network's core)
     out[i] = out[i] + d
     out[j] = out[j] - d
   end
+end
+
+-- G^-1 · rhs with a net's stored factor (grounded at node 1), a budget at a time:
+-- forward then backward substitution. cs = {y = rhs (by node index), p, back};
+-- returns used, done (y then holds the solution, y[1] = 0). Used by the solve, the
+-- marginal loss and the split.
+local function z_column(net, cs, budget)
+  local c = net.chol
+  local ord, dk, ptr, li, lv = c.ord, c.dk, c.ptr, c.li, c.lv
+  local y, used = cs.y, 0
+  cs.p = cs.p or 1
+  if not cs.back then
+    local p = cs.p
+    while p <= #ord and used < budget do
+      local k = ord[p]
+      local yk = y[k]
+      local q1, q2 = ptr[p], ptr[p + 1] - 1
+      if yk ~= 0 then for q = q1, q2 do local j = li[q]; y[j] = y[j] - lv[q] * yk end end
+      y[k] = yk / dk[p]
+      used = used + 2 + q2 - q1
+      p = p + 1
+    end
+    cs.p = p
+    if p > #ord then cs.back, cs.p = true, #ord end
+  end
+  if cs.back then
+    local p = cs.p
+    while p >= 1 and used < budget do
+      local k = ord[p]
+      local v = y[k]
+      local q1, q2 = ptr[p], ptr[p + 1] - 1
+      for q = q1, q2 do v = v - lv[q] * y[li[q]] end
+      y[k] = v
+      used = used + 2 + q2 - q1
+      p = p - 1
+    end
+    cs.p = p
+    if p < 1 then y[1] = 0 return used, true end
+  end
+  return used, false
 end
 
 -- Sparse Cholesky solve: forward substitution (with the pivots), backward
@@ -347,49 +381,36 @@ function solve_stages.chol_init(job)
     local v = (s.inj_src[u] or 0) - (s.inj_load[u] or 0) * s.scale
     y[i], b[i] = v, v
   end
-  s.ch = {y = y, b = b, p = 1, back = false}
+  s.ch = {y = y, b = b}
   return #net.nodes, "chol"
+end
+
+-- One record per solved network (0.4.9): what its potentials (st.V) were computed
+-- from. Written by the solve only, next to V, so a reader gets numbers from one solve
+-- and never rebuilds the solve's conventions (load scaling). draw = the load put on
+-- each transformer input pin; built = the topology the net id belongs to.
+local function record_solved(job, st, net)
+  local s, terminal = job.s, st.topo.terminal
+  local draw = {}
+  for _, u in ipairs(net.nodes) do
+    local info = terminal[u]
+    if info and not info.out then draw[u] = (s.inj_load[u] or 0) * s.scale end
+  end
+  st.solved = st.solved or {}
+  st.solved[s.net] = {tick = job.start, built = st.built, scale = s.scale, draw = draw}
 end
 
 function solve_stages.chol(job, budget)
   local s, st = job.s, kstate()
   local net = st.topo.nets[s.net]
-  local c, ch = net.chol, s.ch
-  local ord, dk, ptr, li, lv, y = c.ord, c.dk, c.ptr, c.li, c.lv, ch.y
-  local used = 0
-  if not ch.back then
-    local p = ch.p
-    while p <= #ord and used < budget do
-      local k = ord[p]
-      local yk = y[k]
-      local q1, q2 = ptr[p], ptr[p + 1] - 1
-      if yk ~= 0 then
-        for q = q1, q2 do local j = li[q]; y[j] = y[j] - lv[q] * yk end
-      end
-      y[k] = yk / dk[p]
-      used = used + 1 + q2 - q1 + 1
-      p = p + 1
-    end
-    ch.p = p
-    if p > #ord then ch.back, ch.p = true, #ord end
-    return used
-  end
-  local p = ch.p
-  while p >= 1 and used < budget do
-    local k = ord[p]
-    local v = y[k]
-    local q1, q2 = ptr[p], ptr[p + 1] - 1
-    for q = q1, q2 do v = v - lv[q] * y[li[q]] end
-    y[k] = v
-    used = used + 1 + q2 - q1 + 1
-    p = p - 1
-  end
-  ch.p = p
-  if p >= 1 then return used end
+  local ch = s.ch
+  local used, done = z_column(net, ch, budget)
+  if not done then return used end
   -- done: potentials (the ground at 0), and the residual
+  local y, li = ch.y, net.chol.li
   local V, nodes = st.V, net.nodes
-  y[1] = 0
   for i, u in ipairs(nodes) do V[u] = y[i] end
+  record_solved(job, st, net)
   local Ax = {}
   apply(net, y, Ax)
   local rr, bb = 0, 0
@@ -480,6 +501,7 @@ function solve_stages.cg(job, budget)
     for k = #pi, 1, -1 do
       V[nodes[pi[k]]] = V[nodes[pj[k]]] + sub[pi[k]] / pg[k]
     end
+    record_solved(job, st, net)
     used = used + #pi
     s.sub = nil
     s.netstats = s.netstats or {}
@@ -514,7 +536,7 @@ function solve_stages.flows(job, budget)
         local cost, wl = w[3], 0
         if cost > 0 then
           local ref = w[4]
-          wl = f * math.min(ref and per_tile * cost * (FLOOR + (1 - FLOOR) * f / ref) or per_tile * cost, 0.95)
+          wl = f * math.min(ref and per_tile * cost * (FLOOR + (1 - FLOOR) * f / ref) or per_tile * cost, LINE_LOSS_MAX)
         end
         add_wire(wire_loads, w[1], w[2], f, wl, w[5])
         lost = lost + wl
@@ -723,7 +745,7 @@ function solve_stages.mlf_init(job)
         if cost > 0 then
           local ref = w[4]
           local k = ref and per_tile * cost * (FLOOR + (1 - FLOOR) * af / ref) or per_tile * cost
-          if k >= 0.95 then d = d + 0.95
+          if k >= LINE_LOSS_MAX then d = d + LINE_LOSS_MAX
           else d = d + (ref and per_tile * cost * (FLOOR + 2 * (1 - FLOOR) * af / ref) or per_tile * cost) end
         end
       end
@@ -733,48 +755,18 @@ function solve_stages.mlf_init(job)
       if ib then y[ib] = y[ib] - g end
     end
   end
-  s.ml = {y = y, p = 1, back = false}
+  s.ml = {y = y}
   return #nodes + #net.edges, "mlf"
 end
 
 function solve_stages.mlf(job, budget)
   local s, st = job.s, kstate()
   local net = st.topo.nets[s.net]
-  local c, ml = net.chol, s.ml
-  local ord, dk, ptr, li, lv, y = c.ord, c.dk, c.ptr, c.li, c.lv, ml.y
-  local used = 0
-  if not ml.back then
-    local p = ml.p
-    while p <= #ord and used < budget do
-      local k = ord[p]
-      local yk = y[k]
-      local q1, q2 = ptr[p], ptr[p + 1] - 1
-      if yk ~= 0 then
-        for q = q1, q2 do local j = li[q]; y[j] = y[j] - lv[q] * yk end
-      end
-      y[k] = yk / dk[p]
-      used = used + 1 + q2 - q1 + 1
-      p = p + 1
-    end
-    ml.p = p
-    if p > #ord then ml.back, ml.p = true, #ord end
-    return used
-  end
-  local p = ml.p
-  while p >= 1 and used < budget do
-    local k = ord[p]
-    local v = y[k]
-    local q1, q2 = ptr[p], ptr[p + 1] - 1
-    for q = q1, q2 do v = v - lv[q] * y[li[q]] end
-    y[k] = v
-    used = used + 1 + q2 - q1 + 1
-    p = p - 1
-  end
-  ml.p = p
-  if p >= 1 then return used end
+  local ml = s.ml
+  local used, done = z_column(net, ml, budget)
+  if not done then return used end
   -- lambda per node (the ground at 0), the sources' mix, then every pole
-  local nodes = net.nodes
-  y[1] = 0
+  local y, nodes = ml.y, net.nodes
   local lam, wsum, lsum = {}, 0, 0
   for i, u in ipairs(nodes) do
     lam[u] = y[i]
@@ -832,7 +824,6 @@ function solve_stages.shares(job, budget)
     end
     if not item.charge then
       item.charge, item.shares, item.p, item.live = {[item.node] = 1}, {}, pos[item.node], 1
-      item.feed = {}                   -- wires carrying its power: {from, to, share of its power}
       item.gen_src = {}                -- generator poles feeding it: pole unit -> share
       result(s, item.unit).up = s.rate[item.node] or 0
     end
@@ -869,7 +860,6 @@ function solve_stages.shares(job, budget)
                 item.live = item.live + 1
               end
               charge[from] = charge[from] + c * ins[k][2] / arr
-              item.feed[#item.feed + 1] = {from, u, c * ins[k][2] / arr}
             end
           end
         end
@@ -877,7 +867,7 @@ function solve_stages.shares(job, budget)
     end
     if item.live <= 0 or item.p < 1 then
       local res = result(s, item.unit)
-      res.shares, res.feed = shares, item.feed
+      res.shares = shares
       if next(item.gen_src) then res.gen_src = item.gen_src end
       s.si = s.si + 1
     end
@@ -893,8 +883,121 @@ end
 -- transformer with the stored factor, cached for the topology) and V0 the
 -- potentials without them: (Z + R_INT I) x - E 1 = -V0, sum x = their measured
 -- total. A negative share (it would run backwards) is set to 0 and solved again.
-local R_INT = 1.0        -- internal resistance, in wire cost units (~1 tile of big pole wire)
+-- Internal (winding) resistance, in wire cost units (1 = a tile of big pole wire),
+-- from a 1% load loss at rated load whatever the setting (so a more punishing load
+-- loss doesn't flatten the split): a transformer losing k of S at rated load loses
+-- k·P/S, a wire of cost R loses p_tile·R·0.9·P/P_ref with P_ref = S/4, so
+-- R_INT = k / (3.6·p_tile) (≈ 11 at 0.025% per tile), for a transformer rated like
+-- the big pole; × sqrt(P_big / S) for one rated S (as poles' r: bigger units are
+-- electrically shorter and take more of the split; 0.4.6)
+local R_INT_K = 1   -- %
+function line_loss_r_int()
+  local s = storage.settings
+  local k, p_tile = R_INT_K, s.per_tile or 0.025
+  if not (p_tile > 0) then return 1 end
+  return math.min(math.max(k / (3.6 * p_tile), 0.01), 1000)
+end
 local SPLIT_HEADROOM = 0.2
+
+-- Input side of the split (0.4.7): when every transformer of the group takes its power
+-- from one input network G with a stored factor, the wires there count too. Its
+-- impedance at the transformer inputs, with G's slack spread over its sources by
+-- rated power w (Σw = 1): Z'_ij = Z_ij - zw_i - zw_j + w·zw, zw = Z·w. Built once per
+-- topology (cached in the output net as ll_zg); returns used, done.
+-- Input potentials at the transformer pins with the group's own draws taken out
+-- (the draws as the input net's solve had them, from its record): V + Z'_G·draw.
+-- Global for the tests.
+---@return number[]
+function line_loss_input_free_potentials(zg, grec, V)
+  local gnodes = kstate().topo.nets[zg.g].nodes
+  local k, d, free = #zg.ii, {}, {}
+  for cc = 1, k do d[cc] = grec.draw[gnodes[zg.ii[cc]]] or 0 end
+  for r = 1, k do
+    local v = V[gnodes[zg.ii[r]]] or 0
+    for cc = 1, k do v = v + zg.Z[r][cc] * d[cc] end
+    free[r] = v
+  end
+  return free
+end
+
+local function input_side(net, list, budget)
+  local st = kstate()
+  local topo = st.topo
+  local zg = net.ll_zg
+  if zg and zg.done then return 0, true end
+  if line_loss_test_no_input_side then return 0, true end   -- (tests only)
+  if not zg then
+    zg = {done = true}
+    net.ll_zg = zg
+    local g
+    local ins = {}
+    for r, item in ipairs(list) do
+      local parts = storage.transformers[item.unit]
+      local pin = parts and parts.pole_in and parts.pole_in.valid and parts.pole_in.unit_number
+      local gr = pin and topo.net_of[pin]
+      if not gr or (g and gr ~= g) then return 1, true end      -- no input net, or several: as before
+      g, ins[r] = gr, pin
+    end
+    local gnet = topo.nets[g]
+    if not gnet or gnet == net or not gnet.chol then return 1, true end
+    local idx = {}
+    for i, u in ipairs(gnet.nodes) do idx[u] = i end
+    local w, wsum = {}, 0
+    for i, u in ipairs(gnet.nodes) do
+      local ga = topo.gen_at[u]
+      local cap = ga and ((ga.w or 0) + (ga.s or 0) + (ga.l or 0) + (ga.a or 0)) or 0
+      local info = topo.terminal[u]
+      if info and info.out then
+        local parts = storage.transformers[info.unit]
+        cap = cap + (parts and parts.rating or 0)
+      end
+      if cap > 0 then w[i], wsum = cap, wsum + cap end
+    end
+    if wsum <= 0 then return 1, true end
+    local ii = {}
+    for r, u in ipairs(ins) do
+      ii[r] = idx[u]
+      if not ii[r] then return 1, true end
+    end
+    for i, v in pairs(w) do w[i] = v / wsum end
+    zg.done, zg.g, zg.ii, zg.w, zg.c, zg.cols = false, g, ii, w, 1, {}
+  end
+  local gnet = topo.nets[zg.g]
+  local n = #gnet.nodes
+  local used = 0
+  while zg.c <= #zg.ii + 1 and used < budget do
+    if not zg.cs then
+      local y = {}
+      for i = 1, n do y[i] = 0 end
+      if zg.c <= #zg.ii then y[zg.ii[zg.c]] = 1 else for i, v in pairs(zg.w) do y[i] = v end end
+      zg.cs = {y = y}
+    end
+    local u, done = z_column(gnet, zg.cs, budget - used)
+    used = used + u
+    if done then
+      local y = zg.cs.y
+      if zg.c <= #zg.ii then
+        local col = {}
+        for r = 1, #zg.ii do col[r] = y[zg.ii[r]] end
+        zg.cols[zg.c] = col
+      else
+        local zw, wzw = {}, 0
+        for r = 1, #zg.ii do zw[r] = y[zg.ii[r]] end
+        for i, v in pairs(zg.w) do wzw = wzw + v * y[i] end
+        local k = #zg.ii
+        local Z = {}
+        for a = 1, k do
+          Z[a] = {}
+          for b = 1, k do Z[a][b] = zg.cols[b][a] - zw[a] - zw[b] + wzw end
+        end
+        zg.Z, zg.cols, zg.w = Z, nil, nil
+      end
+      zg.c, zg.cs = zg.c + 1, nil
+    end
+  end
+  if zg.c > #zg.ii + 1 then zg.done = true return used, true end
+  return used, false
+end
 
 function solve_stages.split_init(job)
   local s, st = job.s, kstate()
@@ -909,7 +1012,7 @@ function solve_stages.split_init(job)
     end
   end
   if #list < 2 then return 1, "next_net" end
-  s.sp = {list = list, mixed = mixed, c = 1, y = nil}
+  s.sp = {list = list, mixed = mixed, c = 1}
   if net.ll_z and #net.ll_z == #list then s.sp.c = #list + 1 end   -- cached for this topology
   net.ll_z = net.ll_z and #net.ll_z == #list and net.ll_z or {}
   return #list, "split"
@@ -918,7 +1021,7 @@ end
 function solve_stages.split(job, budget)
   local s, st = job.s, kstate()
   local net = st.topo.nets[s.net]
-  local sp, c = s.sp, net.chol
+  local sp = s.sp
   local list, Z = sp.list, net.ll_z
   local used = 0
   while sp.c <= #list and used < budget do
@@ -926,51 +1029,35 @@ function solve_stages.split(job, budget)
     if col.i == 1 then                        -- the ground: Z column is 0
       Z[sp.c] = {}
       for r = 1, #list do Z[sp.c][r] = 0 end
-      sp.c, sp.y = sp.c + 1, nil
+      sp.c, sp.cs = sp.c + 1, nil
     else
-      local ord, dk, ptr, li, lv = c.ord, c.dk, c.ptr, c.li, c.lv
-      if not sp.y then
+      if not sp.cs then
         local y = {}
         for i = 1, #net.nodes do y[i] = 0 end
         y[col.i] = 1
-        sp.y, sp.p, sp.back = y, 1, false
+        sp.cs = {y = y}
       end
-      local y = sp.y
-      if not sp.back then
-        local p = sp.p
-        while p <= #ord and used < budget do
-          local k = ord[p]
-          local yk = y[k]
-          local q1, q2 = ptr[p], ptr[p + 1] - 1
-          if yk ~= 0 then for q = q1, q2 do local j = li[q]; y[j] = y[j] - lv[q] * yk end end
-          y[k] = yk / dk[p]
-          used = used + 2 + q2 - q1
-          p = p + 1
-        end
-        sp.p = p
-        if p > #ord then sp.back, sp.p = true, #ord end
-      else
-        local p = sp.p
-        while p >= 1 and used < budget do
-          local k = ord[p]
-          local v = y[k]
-          local q1, q2 = ptr[p], ptr[p + 1] - 1
-          for q = q1, q2 do v = v - lv[q] * y[li[q]] end
-          y[k] = v
-          used = used + 2 + q2 - q1
-          p = p - 1
-        end
-        sp.p = p
-        if p < 1 then
-          y[1] = 0
-          Z[sp.c] = {}
-          for r = 1, #list do Z[sp.c][r] = y[list[r].i] end
-          sp.c, sp.y = sp.c + 1, nil
-        end
+      local u, done = z_column(net, sp.cs, budget - used)
+      used = used + u
+      if done then
+        local y = sp.cs.y
+        Z[sp.c] = {}
+        for r = 1, #list do Z[sp.c][r] = y[list[r].i] end
+        sp.c, sp.cs = sp.c + 1, nil
       end
     end
   end
   if sp.c <= #list then return used end
+  if not sp.g_done then
+    local u, done = input_side(net, list, math.max(budget - used, 1))
+    used = used + u
+    if not done then return used end
+    sp.g_done = true
+  end
+  local zg = net.ll_zg and net.ll_zg.Z and #net.ll_zg.Z == #list and net.ll_zg
+  -- the input net's potentials need its solve record (same topology); else output side only
+  local grec = zg and (kstate().solved or {})[zg.g]
+  if not (grec and grec.built == kstate().built) then zg = nil end
   -- the small system, with negative shares dropped
   local k, V = #list, st.V
   local xm, total = {}, 0
@@ -980,6 +1067,20 @@ function solve_stages.split(job, budget)
     local v = V[list[r].u] or 0
     for cc = 1, k do v = v - Z[cc][r] * xm[cc] end
     v0[r] = v
+  end
+  if zg then
+    -- input potentials without the transformers' draws: (Z_L + R + Z'_G) x - E = -(v0_L - v0_G)
+    local free = line_loss_input_free_potentials(zg, grec, V)
+    for r = 1, k do v0[r] = v0[r] - free[r] end
+  end
+  local r_int, ref = {}, ll_tier_reference and ll_tier_reference() or 300e6
+  do
+    local base = line_loss_r_int()
+    for r = 1, k do
+      local parts = storage.transformers[list[r].unit]
+      local S = parts and parts.rating
+      r_int[r] = (S and S > 0) and base * math.sqrt(ref / S) or base
+    end
   end
   local active = {}
   for r = 1, k do active[r] = true end
@@ -993,7 +1094,9 @@ function solve_stages.split(job, budget)
     local A = {}
     for a = 1, n do
       A[a] = {}
-      for b = 1, n do A[a][b] = Z[idx[b]][idx[a]] + (a == b and R_INT or 0) end
+      for b = 1, n do
+        A[a][b] = Z[idx[b]][idx[a]] + (a == b and r_int[idx[a]] or 0) + (zg and zg.Z[idx[a]][idx[b]] or 0)
+      end
       A[a][n + 1], A[a][n + 2] = -1, -v0[idx[a]]
     end
     A[n + 1] = {}
@@ -1022,6 +1125,19 @@ function solve_stages.split(job, budget)
     if not worst then break end
     active[worst], x[worst] = false, 0
   end
+  -- A non-finite result (a near-singular system or bad input) must never reach the
+  -- engine: keep the split the engine has now (measured outputs) and log the system
+  -- once per save for a report
+  local ok = true
+  for r = 1, k do if not is_finite(x[r] or 0) then ok = false end end
+  if not ok then
+    for r = 1, k do x[r] = xm[r] end
+    if not storage.ll_split_logged then
+      storage.ll_split_logged = true
+      log("Line loss: split gave a non-finite result, kept the measured split. " .. serpent.line(
+        {k = k, xm = xm, v0 = v0, r_int = r_int, input_side = zg ~= nil, Z = Z, ZG = zg and zg.Z}))
+    end
+  end
   s.ll_split = s.ll_split or {}
   for r = 1, k do
     s.ll_split[list[r].unit] = {share = total > 0 and math.max(x[r] or 0, 0) / total or 1 / k,
@@ -1039,7 +1155,7 @@ function solve_stages.hand(job)
   -- Line loss transformers: the split as caps on their buffers. The ratio of the
   -- buffers sets the engine's split; their sum the room for demand to grow
   local ll_total = {}
-  for unit, sp in pairs(s.ll_split or {}) do
+  for unit in pairs(s.ll_split or {}) do
     local parts = storage.transformers[unit]
     local net = parts and parts.out_net
     if net then ll_total[net] = (ll_total[net] or 0) + (parts.p_in or 0) end
@@ -1047,8 +1163,9 @@ function solve_stages.hand(job)
   for unit, parts in pairs(storage.transformers) do
     if parts.ll then
       local sp = s.ll_split and s.ll_split[unit]
-      if sp and parts.out_net and ll_total[parts.out_net] then
-        local cap = math.max(sp.share * ll_total[parts.out_net] / 60 * (1 + sp.headroom), 1000)
+      local total = sp and parts.out_net and ll_total[parts.out_net]
+      local cap = total and math.max(sp.share * total / 60 * (1 + sp.headroom), 1000)
+      if cap and is_finite(cap) then     -- (a non-finite cap never reaches the engine: uncapped instead)
         parts.ll_cap, parts.ll_buf, parts.ll_share = cap, cap, sp.share
         local iin, iout = parts.interface_in, parts.interface_out
         if iin and iin.valid and iout and iout.valid then iin.electric_buffer_size, iout.electric_buffer_size = cap, cap end
@@ -1068,7 +1185,7 @@ function solve_stages.hand(job)
     end
     parts.kirch_up_loss = nil
     parts.kirch_shares = res and res.shares or nil
-    parts.kirch_feed = res and res.feed or nil         -- hover highlight
+    parts.kirch_feed = nil                             -- (until 0.4.7: never read)
     parts.kirch_gen_src = res and res.gen_src or nil
     if res and res.up then
       parts.kirch_up_loss = res.up / (1 + res.up)
@@ -1115,6 +1232,12 @@ function kirchhoff_update(tick)
   if st.format ~= FORMAT then
     st.job, st.topo, st.stats, st.format = nil, nil, nil, FORMAT
   end
+  -- transformers still being converted: the topology refers to parts already gone
+  -- (no solve, no pole destroyed on it); the refresh after the batch rebuilds it
+  if storage.ll_convert and #storage.ll_convert > 0 then
+    st.job = nil
+    return
+  end
   local job = st.job
   if not job then
     -- a refresh every REFRESH ticks; sooner after an overloaded pole died
@@ -1125,7 +1248,11 @@ function kirchhoff_update(tick)
     if tick % REFRESH ~= START and not quick then return end
     storage.kirchhoff_quick = nil
     st.last_start = tick
-    local stale = not st.topo or st.rev ~= storage.wire_graph_rev or tick - (st.built or 0) >= REBUILD_EVERY
+    -- generators built or removed (a bot laying a solar field): at most one rebuild
+    -- every GEN_REBUILD ticks for them
+    local gens = storage.ll_gens_changed and tick - (st.built or 0) >= GEN_REBUILD
+    local stale = not st.topo or st.rev ~= storage.wire_graph_rev or gens or tick - (st.built or 0) >= REBUILD_EVERY
+    if stale then storage.ll_gens_changed = nil end
     job = {start = tick, rev = storage.wire_graph_rev, stage = stale and "start" or "status"}
     st.job = job
     profiler = want_profiler() and new_profiler() or nil
@@ -1216,7 +1343,7 @@ local cumulative_cache, cumulative_cache_tick = {}, -1
 
 -- Share of a transformer's draw that it passes on (its output), and how its
 -- own loss splits between inefficiency and core loss. An idle transformer
--- passes on the efficiency setting, with no core loss counted.
+-- passes everything on (no load, no copper loss; no core loss counted).
 local function transfer(parts)
   local draw, out = parts.p_draw or 0, parts.p_out or 0
   local ineff, core = parts.ineff_burn or 0, parts.no_load_burn or 0
@@ -1225,8 +1352,7 @@ local function transfer(parts)
     local split = ineff + core > 0 and ineff / (ineff + core) or 1
     return out / draw, lost / draw * split, lost / draw * (1 - split)
   end
-  local e = storage.settings.efficiency or 1
-  return e, 1 - e, 0
+  return 1, 0, 0                 -- idle: copper loss ~ load², nothing passed
 end
 
 

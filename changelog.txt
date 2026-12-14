@@ -1,4 +1,77 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.13
+Date: 2026-12-14
+  Changes:
+    - Transformer tiers rated Small 5.5 MW, Medium 100 MW, Big 800 MW (were 50 MW, 300 MW, 1 GW).
+    - Bigger transformers lose a smaller share of their power; the loss settings are the Medium's.
+    - Settings: transformer loss is set as minimum loss and loss at rated load (custom values of the old settings go back to default).
+    - Recipes: Medium 6x and Big 12x the Small's ingredients.
+    - Existing saves: transformers that would lose less as a bigger tier are upgraded once, for free, with a message.
+    - Tips: the transformer efficiency chart shows each tier's best point and the new handovers.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.12
+Date: 2026-12-14
+  Changes:
+    - Remote interface: time measurement switches itself off when nobody reads it for 10 s.
+  Bugfixes:
+    - Crash "real number expected got inf" in the parallel transformer split.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.11
+Date: 2026-12-14
+  Bugfixes:
+    - Remote interface: time usage measures each second on its own (it summed the whole recording).
+    - Remote interface: topology includes its own wires.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.10
+Date: 2026-12-14
+  Features:
+    - Read-only remote interface for other mods (experimental), used by Line loss recorder.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.9
+Date: 2026-12-14
+  Bugfixes:
+    - Parallel transformers: the input side of the split misread the input network when generation and demand readings differed.
+    - Power capacity no longer counts accumulators.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.8
+Date: 2026-12-13
+  Features:
+    - Transformer hover option: power passed as percentage of rating.
+  Changes:
+    - Code cleanup: unused functions and dead branches removed.
+    - Performance: less work with many transformers and while building generators; smaller saves.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.7
+Date: 2026-12-13
+  Changes:
+    - Tips and tricks: a Line loss category with 14 tips, each with a live simulation run by Line loss's own solver.
+    - Saves still at the old 1% transformer load loss move to the new default, 2%.
+    - Parallel transformers now share load by the resistance of the whole path, input side included.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.6
+Date: 2026-12-12
+  Changes:
+    - Big balance change: three transformer tiers with their own rated power: Small (50 MW), Medium (300 MW) and Big (1 GW) transformer. Recipes cost more per tier but less per MW; the upgrade planner swaps tiers in place.
+    - Existing Line loss transformers become Small transformers: those that ran above 50 MW get much higher load loss until upgraded (listed in chat on load).
+    - Transformer ratings no longer come from the poles; tight ratings never apply to transformers.
+    - Transformer load loss grows with the square of the power flow (2% at the rating), replacing the flat efficiency: light load loses about the same, overload much more.
+    - "Transformer efficiency" setting replaced by "Transformer load loss at rated load (%)"; saves get the default.
+    - Transformer no-load loss (was core loss) default raised from 0.1% to 0.5% of the rating; saves at the old 0.1% move to 0.5%.
+    - Parallel Line loss transformers split the power by their internal resistance, from their rating (bigger tiers take more).
+    - Transformer panel: output as % of the rating.
+    - Overlapping wires: the worse wire is drawn on top.
+  Bugfixes:
+    - Converted or reverted transformers lost their circuit and logistic conditions and the circuit wires on their body.
+    - A Power Overload transformer converted right after being built lost its wires.
+    - A refresh could run while transformers were being converted.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.5
+Date: 2026-12-11
+  Changes:
+    - Loss as % of power carried: Yellow from / Red from sliders instead of contrast (Line Loss Toolkit, per player).
+  Bugfixes:
+    - Fixed a crash when a machine was removed while the network was being scanned.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.4
 Date: 2026-12-11
   Changes:

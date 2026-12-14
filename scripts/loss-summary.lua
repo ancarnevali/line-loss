@@ -9,6 +9,7 @@
 -- Split: line loss by network type (generator-fed inputs apart), transformer
 -- losses into inefficiency and core loss in the ratio of the values set.
 -- Capacity: rated output of the generators the topology found on the surface
+-- (topo.gen_at[].gen_cap: generators only, accumulators are storage)
 -- (solar panels at full daylight), by type in the tooltip. Peak: the highest
 -- 5 s generation over the last hour, sampled every second whether or not a
 -- panel is open (one maximum per 2 minutes, with its breakdown by type); only
@@ -92,7 +93,7 @@ local function summarise(surface, tick)
     local node = graph[unit]
     add(node and node.e)
     if at.surface == surface.index then
-      for name, w in pairs(at.cap or {}) do
+      for name, w in pairs(at.gen_cap) do
         by_type[name] = (by_type[name] or 0) + w
         counts[name] = (counts[name] or 0) + (at.count[name] or 0)
         capacity = capacity + w
@@ -177,7 +178,6 @@ function loss_summary_on_tick(tick)
     update_loss_summary(indices, tick)
   end
   if tick % PEAK_EVERY ~= 0 then return end
-  storage.summary_peak = nil      -- the 10-minute peak of 0.2.4 builds
   local seen = {}
   for _, player in pairs(game.connected_players) do
     local surface = player.surface
@@ -436,7 +436,7 @@ local function network_section(player, tick)
   if comp then
     for u, ga in pairs(topo.gen_at) do
       if topo.comp_of[u] == comp then
-        for name, w in pairs(ga.cap or {}) do
+        for name, w in pairs(ga.gen_cap) do
           cap[name] = (cap[name] or 0) + w
           counts[name] = (counts[name] or 0) + (ga.count[name] or 0)
           capacity = capacity + w

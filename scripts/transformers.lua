@@ -2,8 +2,8 @@
 -- and charges the losses through hidden consumers next to each transformer:
 --   at the output (downstream network):
 --     "Line loss"          delivered * L / (1 - L), L = downstream line loss
---     "Transformer losses" inefficiency p_out * (1 - e) / e, plus the core
---                          loss (a share of the rating, while switched on)
+--     "Transformer losses" load loss k * p_out² / rating, plus the no-load
+--                          loss (a share of the rating, while passing power)
 -- Power Overload's interfaces carry the power on the wires plus the
 -- transformer losses, so the upstream network pays for all of them. Losses on
 -- the wires from generators are paid at the generators (generation-loss.lua).
@@ -17,10 +17,10 @@
 -- Our consumers go on that hidden surface too, at the same positions, so they
 -- join the same networks without being visible or in the way.
 --
--- Power per transformer: every MEASURE_INTERVAL ticks, the downstream network's
--- statistics give how much Power Overload's output interfaces produced. When
--- several transformers feed the same network, that total is split by their
--- buffer sizes, which Power Overload adapts to each transformer's throughput.
+-- Power per transformer: measured every tick at its input interface (Line loss
+-- transformers: what ll_transfer moves), averaged over MEASURE_INTERVAL ticks.
+-- The network statistics, split by buffer size, are only the fallback when the
+-- input was starved or not connected.
 
 ---@class LineLossTransformer
 ---@field transformer LuaEntity
@@ -45,7 +45,8 @@
 ---@field p_draw number  total power drawn from the upstream network: p_out + inefficiency + core loss (W)
 ---@field line_burn number
 ---@field ineff_burn number
----@field rating number?  rated power: the weaker side's strongest pole (W)
+---@field rating number?  rated power (W): Line loss transformers their tier's (0.4.6), others the weaker side's strongest pole
+---@field loss_factor number?  size factor on both transformer losses (0.4.13): Line loss transformers only, nil = 1
 ---@field no_load_burn number  constant loss while switched on (W)
 
 TRANSFORMER_NAMES = {
@@ -53,9 +54,16 @@ TRANSFORMER_NAMES = {
   ["po-transformer-high"] = true,
   ["po-transformer-low"] = true,
   ["line-loss-transformer"] = true,
+  ["line-loss-power-transformer"] = true,
+  ["line-loss-grid-transformer"] = true,
 }
-TRANSFORMER_NAME_LIST = {"po-transformer", "po-transformer-high", "po-transformer-low", "line-loss-transformer"}
-LL_TRANSFORMER = "line-loss-transformer"
+TRANSFORMER_NAME_LIST = {"po-transformer", "po-transformer-high", "po-transformer-low", "line-loss-transformer",
+  "line-loss-power-transformer", "line-loss-grid-transformer"}
+LL_TRANSFORMER = "line-loss-transformer"     -- the small tier (Distribution transformer)
+LL_TIERS = require("__line-loss__/scripts/tiers")
+-- Line loss transformers, every tier
+LL_NAMES = {}
+for _, t in ipairs(LL_TIERS.list) do LL_NAMES[t.name] = true end
 
 LINE_EEI = "line-loss-line-consumer"
 INEFF_EEI = "line-loss-ineff-consumer"
@@ -178,6 +186,34 @@ function line_loss_pole_rating(pole)
   return pole_rating(pole)
 end
 
+-- Pole ratings for transformers: never tight (0.4.6)
+local plain_lookup
+local function plain_rating(pole)
+  if not plain_lookup then plain_lookup = ratings.make_rating_lookup(shared, settings.startup, script.active_mods, false) end
+  local w = plain_lookup(pole.name)
+  if not w then return nil end
+  local quality = pole.quality
+  return w * (quality and quality.default_multiplier or 1)
+end
+
+-- (tips: a pole's rating with tight ratings off, whatever the setting)
+function line_loss_pole_rating_plain(pole)
+  return plain_rating(pole)
+end
+
+-- A Line loss transformer's own rating: its tier's, times quality (and the big
+-- pole's scale in Krastorio 2 / Pyanodon)
+local tier_scale
+function ll_tier_rating(entity)
+  tier_scale = tier_scale or LL_TIERS.scale(shared, script.active_mods)
+  local quality = entity.quality
+  return LL_TIERS.rating(entity.name, tier_scale, quality and quality.default_multiplier or 1)
+end
+function ll_tier_reference()
+  tier_scale = tier_scale or LL_TIERS.scale(shared, script.active_mods)
+  return LL_TIERS.reference(tier_scale)
+end
+
 ---@param hidden_pole LuaEntity?
 ---@return number?, string?  highest rating among the real poles wired to it, and that pole's name
 local function side_rating(hidden_pole)
@@ -188,7 +224,7 @@ local function side_rating(hidden_pole)
   for _, connection in pairs(connector.connections) do
     local other = connection.target.owner
     if other.valid and other.type == "electric-pole" and string.sub(other.name, 1, 10) ~= "po-hidden-" then
-      local w = pole_rating(other)
+      local w = plain_rating(other)
       if w and (not best or w > best) then best, best_name = w, other.name end
     end
   end
@@ -197,6 +233,14 @@ end
 
 ---@param parts LineLossTransformer
 local function update_rating(parts)
+  local e = parts.transformer
+  if parts.ll and e and e.valid then
+    parts.rating_in, parts.rating_out = nil, nil
+    parts.rating = ll_tier_rating(e)
+    parts.loss_factor = LL_TIERS.size_factor(parts.rating, tier_scale)
+    return
+  end
+  parts.loss_factor = nil
   local r_in, name_in = side_rating(parts.pole_in)
   local r_out, name_out = side_rating(parts.pole_out)
   -- for the panel's core-loss tooltip
@@ -271,33 +315,13 @@ local function loads_cache_table()
   return cache
 end
 
--- Generation only (the peak tracker, every second): what the network's
--- producers other than transformer outputs made over the last 5 s, by name
+-- Generation only (the peak tracker): what the network's producers other than
+-- transformer outputs made over the last 5 s, by name (the shared reading below)
 ---@param pole LuaEntity
 ---@return number, table<string, number>
 function get_network_generation(pole)
-  local statistics = pole.electric_network_statistics
-  local qualities = get_quality_names()
-  local total, by_name = 0, {}
-  local function produced(name, quality)
-    if not is_output_interface(name) then
-      local value = flow(statistics, "output", name, quality)
-      total = total + value
-      by_name[name] = (by_name[name] or 0) + value
-    end
-  end
-  for outer, inner in pairs(statistics.output_quality_counts or {}) do
-    if type(inner) == "table" then
-      if qualities[outer] then
-        for name in pairs(inner) do produced(name, outer) end
-      else
-        for quality in pairs(inner) do
-          if qualities[quality] then produced(outer, quality) end
-        end
-      end
-    end
-  end
-  return total, by_name
+  local loads = get_network_loads(pole, game.tick)
+  return loads.generated, loads.gen_by_name
 end
 
 ---@param pole LuaEntity
@@ -386,10 +410,10 @@ function register_transformer(entity)
     position_in = {x = position.x - 0.6, y = position.y},
     position_out = {x = position.x + 0.6, y = position.y},
     p_out = 0, p_deliv = 0, p_in = 0, p_draw = 0, line_burn = 0, ineff_burn = 0,
-    ll = entity.name == LL_TRANSFORMER or nil,
+    ll = LL_NAMES[entity.name] or nil,
   }
   script.register_on_object_destroyed(entity)
-  if entity.name == LL_TRANSFORMER then
+  if LL_NAMES[entity.name] then
     -- a name like Power Overload's: from the game's backer names (train stops, radars...)
     local names = game.backer_names or {}
     storage.transformers[unit].name = #names > 0 and names[math.random(#names)] or nil
@@ -419,7 +443,23 @@ end
 function unregister_transformer(unit)
   local parts = storage.transformers[unit]
   if not parts then return end
-  if parts.ll then ll_destroy_parts(parts) end
+  if parts.ll then
+    -- upgraded to another tier in place: the new one took over the hidden parts
+    local heir
+    for u, other in pairs(storage.transformers) do
+      if u ~= unit and other.ll and other.transformer and other.transformer.valid and other.position_in
+          and parts.position_in and math.abs(other.position_in.x - parts.position_in.x) < 0.1
+          and math.abs(other.position_in.y - parts.position_in.y) < 0.1 then heir = other break end
+    end
+    if heir then
+      if parts.signals and parts.signals.valid and parts.signals ~= heir.signals then parts.signals.destroy() end
+      for _, key in pairs({"line_eei", "ineff_eei", "line_in_eei"}) do
+        if parts[key] == heir[key] then parts[key] = nil end
+      end
+    else
+      ll_destroy_parts(parts)
+    end
+  end
   for _, key in pairs({"line_eei", "ineff_eei", "line_in_eei"}) do
     local entity = parts[key]
     if entity and entity.valid then entity.destroy() end
@@ -480,27 +520,20 @@ local function ensure_consumer(parts, key, name, surface, position)
   return entity
 end
 
--- The input "Line loss" consumer of generator-fed transformers is gone since
--- 0.2.5: the generators pay for their wires (generation-loss.lua). Any left
--- from an older save is removed here.
----@param parts LineLossTransformer
----@param wanted boolean
-function set_generator_consumer(parts, wanted)
-  if parts.line_in_eei then
-    if parts.line_in_eei.valid then parts.line_in_eei.destroy() end
-    parts.line_in_eei = nil
-  end
-end
-
 -- Finds Power Overload's hidden parts and creates our consumers next to them.
 -- Power Overload creates its interfaces a tick after the transformer is built
 -- and may recreate them, so this is retried until everything is found.
 ---@param parts LineLossTransformer
+local LL_PART_KEYS = {"pole_in", "pole_out", "pole_in_alt", "pole_out_alt", "interface_in", "interface_out"}
 local function refresh_parts(parts)
   local entity = parts.transformer
   local surface = entity.surface
   if parts.ll then
-    ll_build_parts(parts)                      -- ours: recreate anything missing
+    -- ours: recreate anything missing (only then: rebuilding walks every transformer)
+    for _, key in ipairs(LL_PART_KEYS) do
+      local p = parts[key]
+      if not (p and p.valid) then ll_build_parts(parts) break end
+    end
   end
   if not (parts.pole_in and parts.pole_in.valid) then
     parts.pole_in = find_at(surface, HIDDEN_POLE_IN, parts.position_in)
@@ -528,7 +561,6 @@ local function refresh_parts(parts)
   end
   ensure_consumer(parts, "line_eei", LINE_EEI, hidden_surface, parts.position_out)
   ensure_consumer(parts, "ineff_eei", INEFF_EEI, hidden_surface, parts.position_out)
-  set_generator_consumer(parts, false)
 end
 
 
@@ -554,13 +586,22 @@ line_loss_set_burn = set_burn   -- (also used by generation-loss.lua)
 
 -- Efficiency settings -----------------------------------------------------------
 
----@return boolean active, number efficiency
+-- Copper (I²R) loss of a transformer passing p watts: k at its rating S, growing
+-- with the square of the load (light load nearly free, overload much more; two
+-- in parallel at half load lose half of one at full load). No rating known: k·p.
+function ll_copper_loss(p, rating, k)
+  if not (p and p > 0 and k and k > 0) then return 0 end
+  if not (rating and rating > 0) then return k * p end
+  return k * p * p / rating
+end
+
+---@return boolean active, number k
 local function ineff_settings()
   local s = storage.settings
   -- Only when Power Overload itself transfers losslessly, otherwise the
-  -- inefficiency would be charged twice
-  local active = s.po_efficiency >= 0.9999 and s.efficiency < 1
-  return active, s.efficiency
+  -- loss would be charged twice
+  local k = s.copper or 0
+  return s.po_efficiency >= 0.9999 and k > 0, k
 end
 
 function check_po_efficiency_warning()
@@ -570,9 +611,7 @@ function check_po_efficiency_warning()
     return
   end
   if storage.po_efficiency_warned or #game.connected_players == 0 then return end
-  game.print({"line-loss.po-efficiency-warning",
-    string.format("%g", po_efficiency * 100),
-    string.format("%g", storage.settings.efficiency * 100)})
+  game.print({"line-loss.po-efficiency-warning", string.format("%g", po_efficiency * 100)})
   storage.po_efficiency_warned = true
 end
 
@@ -685,7 +724,7 @@ function update_transformers(tick)
   end
 
   local settings_ = storage.settings
-  local ineff_active, efficiency = ineff_settings()
+  local ineff_active, copper = ineff_settings()
   local po_efficiency = settings_.po_efficiency > 0 and settings_.po_efficiency or 1
   for _, parts in pairs(transformers) do
     if not parts.sampled then
@@ -698,13 +737,14 @@ function update_transformers(tick)
     local loss = 1 - get_line_factor(parts)
     parts.line_burn = parts.p_deliv * loss / (1 - loss)
     parts.p_out = parts.p_deliv + parts.line_burn
-    parts.ineff_burn = ineff_active and parts.p_out * (1 - efficiency) / efficiency or 0
+    local factor = parts.loss_factor or 1
+    parts.ineff_burn = ineff_active and ll_copper_loss(parts.p_out, parts.rating, copper) * factor or 0
     -- Core loss: constant while the transformer is passing power (switched on and
     -- delivering more than 1 kW, our own consumers excluded); an output-only
     -- connection used to draw it from the downstream network
     local entity = parts.transformer
     local on = entity and entity.valid and entity.power_switch_state and parts.p_deliv > 1000
-    parts.no_load_burn = on and (parts.rating or 0) * settings_.no_load or 0
+    parts.no_load_burn = on and (parts.rating or 0) * settings_.no_load * factor or 0
     -- Both at the output: Power Overload's interfaces carry them
     parts.p_in = (parts.p_out + parts.ineff_burn + parts.no_load_burn) / po_efficiency
     parts.p_draw = parts.p_in
@@ -998,7 +1038,7 @@ end
 
 -- Power Overload's transformers converted into Line loss transformers (0.4.1) ----------
 -- Queued on load (migrations) and whenever one is built (e.g. from an old blueprint);
--- a few per tick. Same spot, force, quality and switch state; its colour on the map
+-- a few per tick. Same spot, force, quality, switch state and conditions; its colour on the map
 -- kept; the hidden poles' wires moved onto the new ones (circuit wires onto the body).
 
 local CONVERT_PER_TICK = 5
@@ -1022,6 +1062,28 @@ function ll_queue_all_conversions()
   for _, unit in ipairs(units) do ll_queue_conversion(unit) end
 end
 
+-- The switch's enable and logistic conditions (power switch control behaviour),
+-- carried across conversion and revert (else a load-shedding switch stops reacting)
+local CONTROL_KEYS = {"circuit_enable_disable", "circuit_condition", "connect_to_logistic_network", "logistic_condition"}
+local function read_control(e)
+  local ok, cb = pcall(function() return e.get_control_behavior() end)
+  if not (ok and cb) then return nil end
+  local saved = {}
+  for _, k in ipairs(CONTROL_KEYS) do
+    local ok_k, v = pcall(function() return cb[k] end)
+    if ok_k then saved[k] = v end
+  end
+  return saved
+end
+local function write_control(e, saved)
+  if not saved then return end
+  local ok, cb = pcall(function() return e.get_or_create_control_behavior() end)
+  if not (ok and cb) then return end
+  for _, k in ipairs(CONTROL_KEYS) do
+    if saved[k] ~= nil then pcall(function() cb[k] = saved[k] end) end
+  end
+end
+
 local function convert(unit)
   local parts = storage.transformers[unit]
   if not parts or parts.ll then return end
@@ -1031,6 +1093,9 @@ local function convert(unit)
   local on = e.power_switch_state
   local c = transformer_colour and transformer_colour(unit)
   local id = defines.wire_connector_id
+  -- PO's hidden poles, if not found yet (converted right after being built)
+  if not (parts.pole_in and parts.pole_in.valid) then parts.pole_in = find_at(surface, HIDDEN_POLE_IN, parts.position_in) end
+  if not (parts.pole_out and parts.pole_out.valid) then parts.pole_out = find_at(surface, HIDDEN_POLE_OUT, parts.position_out) end
   -- the player's wires on PO's hidden poles
   local wires = {}
   for _, key in pairs({"pole_in", "pole_out"}) do
@@ -1050,6 +1115,19 @@ local function convert(unit)
     end
     wires[key] = list
   end
+  -- the player's circuit wires on the body (the switch condition reads them)
+  local body = {}
+  for _, w in pairs({id.circuit_red, id.circuit_green}) do
+    local conn = e.get_wire_connector(w, false)
+    for _, k in pairs(conn and conn.connections or {}) do
+      local owner = k.target and k.target.owner
+      if k.origin ~= defines.wire_origin.script and owner and owner.valid and owner.surface == surface
+          and owner ~= parts.pole_in and owner ~= parts.pole_out then
+        body[#body + 1] = {w = w, target = k.target}
+      end
+    end
+  end
+  local control = read_control(e)
   -- PO's parts go first (for its -high / -low it cleans up only at the end of the
   -- tick, and ours are built at the same spots)
   for _, key in pairs({"pole_in", "pole_out", "interface_in", "interface_out"}) do
@@ -1074,6 +1152,10 @@ local function convert(unit)
   local np = storage.transformers[new.unit_number]
   new.power_switch_state = on
   if not np then return end
+  write_control(new, control)
+  for _, item in ipairs(body) do
+    if item.target.valid then new.get_wire_connector(item.w, true).connect_to(item.target, false) end
+  end
   if c then np.color = {r = c.r, g = c.g, b = c.b} end
   for key, list in pairs(wires) do
     local p = np[key]
@@ -1108,7 +1190,7 @@ end
 
 -- Back to Power Overload's transformers (/ll-revert-transformers), the mirror of the
 -- conversion: e.g. before removing Line loss from a save. Same spot, force, quality,
--- switch state and wires (circuit wires from the body go on the input pole); names,
+-- switch state, circuit and logistic conditions, and wires (circuit wires stay on the body); names,
 -- colours, "Show as" and circuit signals are lost. Automatic conversion stays off
 -- until /ll-convert-transformers.
 
@@ -1133,13 +1215,19 @@ local function revert(unit)
   end
   collect(parts.pole_in, id.pole_copper, wires.pole_in, id.pole_copper)
   collect(parts.pole_out, id.pole_copper, wires.pole_out, id.pole_copper)
-  for _, w in pairs({id.circuit_red, id.circuit_green}) do collect(e, w, wires.pole_in, w) end
+  local body = {}
+  for _, w in pairs({id.circuit_red, id.circuit_green}) do collect(e, w, body, w) end
+  local control = read_control(e)
   ll_destroy_parts(parts)
   e.destroy{raise_destroy = true}
   local new = surface.create_entity{name = "po-transformer", position = position, force = force, quality = quality,
     raise_built = true}                         -- Power Overload builds its parts on this event
   if not new then return false end
   new.power_switch_state = on
+  write_control(new, control)
+  for _, item in ipairs(body) do
+    if item.target.valid then new.get_wire_connector(item.w, true).connect_to(item.target, false) end
+  end
   register_transformer(new)
   for key, list in pairs(wires) do
     local name = key == "pole_in" and "po-hidden-electric-pole-in" or "po-hidden-electric-pole-out"

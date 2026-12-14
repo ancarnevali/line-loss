@@ -35,20 +35,20 @@ data:extend{
   },
   {
     type = "double-setting",
-    name = "line-loss-transformer-efficiency",
+    name = "line-loss-min-loss",
     setting_type = "runtime-global",
-    default_value = 0.99,
-    minimum_value = 0.01,
-    maximum_value = 1,
+    default_value = 2,
+    minimum_value = 0,
+    maximum_value = 10,
     order = "d"
   },
   {
     type = "double-setting",
-    name = "line-loss-no-load",
+    name = "line-loss-rated-loss",
     setting_type = "runtime-global",
-    default_value = 0.1,
+    default_value = 2.5,
     minimum_value = 0,
-    maximum_value = 5,
+    maximum_value = 20,
     order = "e"
   },
   {

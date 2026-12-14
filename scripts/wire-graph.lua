@@ -58,11 +58,6 @@ local function info_of(name)
   return info
 end
 
--- Line resistance of a pole prototype at normal quality (big pole = 1; hidden poles 1)
-function line_loss_resistance(name)
-  return info_of(name).r
-end
-
 -- Supply area distance of a prototype at a quality, cached
 local supply_cache = {}
 ---@param name string
@@ -110,12 +105,6 @@ local function pole_info(name, quality, prototype)
   end
   pole_cache[key] = pi
   return pi
-end
-
--- Line resistance of a pole entity (quality included)
----@param pole LuaEntity
-function line_loss_pole_resistance(pole)
-  return pole_info(pole.name, pole.quality, pole.prototype).r
 end
 
 -- A wire straight from a transmission pole to a distribution pole (medium,
@@ -455,28 +444,37 @@ function init_wire_graph()
     wire_graph_mark(parts.pole_in)
     wire_graph_mark(parts.pole_out)
   end
-  for _, surface in pairs(game.surfaces) do
-    -- networks with generators or accumulators, whether they produced yet
-    -- or not (an empty accumulator, a lightning rod before any lightning)
-    local gen_nets = {}
-    local types = {"accumulator"}
-    for _, t in ipairs(generator_types(surface)) do types[#types + 1] = t end
-    for _, e in pairs(surface.find_entities_filtered{type = types}) do
-      if is_producer(e) then
-        local ok, net = pcall(function() return e.electric_network_id end)
-        if ok and net then gen_nets[net] = true end
-      end
+  -- the surfaces are scanned one per tick (update_wire_graph), so a base on several
+  -- planets doesn't do every search in one tick
+  local scan = {}
+  for _, surface in pairs(game.surfaces) do scan[#scan + 1] = surface.index end
+  table.sort(scan)
+  storage.wire_graph_scan = scan
+end
+
+local function network_id_of(e) return e.electric_network_id end
+
+-- One surface: a pole of each network with generators or accumulators, whether they
+-- produced yet or not (an empty accumulator, a lightning rod before any lightning)
+local function scan_surface(surface)
+  local gen_nets = {}
+  local types = {"accumulator"}
+  for _, t in ipairs(generator_types(surface)) do types[#types + 1] = t end
+  for _, e in pairs(surface.find_entities_filtered{type = types}) do
+    if is_producer(e) then
+      local ok, net = pcall(network_id_of, e)
+      if ok and net then gen_nets[net] = true end
     end
-    local seen = {}
-    for _, pole in pairs(surface.find_entities_filtered{type = "electric-pole"}) do
-      local net = pole.electric_network_id
-      if net and not seen[net] then
-        seen[net] = true
-        if gen_nets[net] then
-          wire_graph_mark(pole, true)
-        elseif network_has_producers(pole) then
-          wire_graph_mark(pole)
-        end
+  end
+  local seen = {}
+  for _, pole in pairs(surface.find_entities_filtered{type = "electric-pole"}) do
+    local net = pole.electric_network_id
+    if net and not seen[net] then
+      seen[net] = true
+      if gen_nets[net] then
+        wire_graph_mark(pole, true)
+      elseif network_has_producers(pole) then
+        wire_graph_mark(pole)
       end
     end
   end
@@ -533,7 +531,8 @@ function wire_graph_mark_near(entity)
       radius = 16}) do
     local pnet = pole.electric_network_id
     if pnet and (net == nil or pnet == net) then
-      wire_graph_mark(pole, true)
+      -- a network already in the wire graph is followed anyway: no flood
+      if not (storage.wire_graph and storage.wire_graph[pole.unit_number]) then wire_graph_mark(pole, true) end
       return
     end
   end
@@ -608,6 +607,11 @@ function update_wire_graph(tick)
   if not storage.settings.enabled then return end
   if not storage.flood_queue then init_wire_graph() end
   if not storage.wire_graph then storage.wire_graph = {} end
+  local scan = storage.wire_graph_scan
+  if scan and #scan > 0 then
+    local surface = game.get_surface(table.remove(scan, 1))
+    if surface and surface.valid then scan_surface(surface) end
+  end
   resolve_seeds()
   local budget = FLOOD_PER_TICK
   while budget > 0 do

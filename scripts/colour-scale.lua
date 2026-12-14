@@ -3,7 +3,8 @@
 --   power (relative to the busiest wire): a contrast exponent,
 --           step = STEPS x (power / busiest)^gamma; gamma 1 = linear
 --   rated (share of the wire's rating): where yellow and red start
---   losses, share (Line losses, relative to the wire losing most): contrast
+--   losses (Line losses, relative to the wire losing most): contrast
+--   share (loss as % of power carried): where yellow and red start (0.4.5)
 -- Steps to colours and widths for these drawings (and the Line losses view's
 -- relative scale) live here; line-loading.lua draws. A player at the defaults
 -- shares the common drawing; otherwise line-loading.lua gives them their own.
@@ -11,7 +12,9 @@
 
 local STEPS = 20
 local APPLY_EVERY = 10
-local DEFAULTS = {power = {gamma = 1}, rated = {yellow = 0.6, red = 0.8}, losses = {gamma = 1}, share = {gamma = 1}}
+local DEFAULTS = {power = {gamma = 1}, rated = {yellow = 0.6, red = 0.8}, losses = {gamma = 1}, share = {yellow = 0.01, red = 0.02}}
+-- loss as % of power carried: steps of 0.1% (SHARE_STEP), up to 10%
+local SHARE_STEP, SHARE_STEPS = 0.001, 100
 local GREEN, YELLOW, RED = {0.15, 0.80, 0.20}, {1.00, 0.85, 0.10}, {0.90, 0.12, 0.10}
 
 local function mix(a, b, t)
@@ -52,7 +55,21 @@ end
 function colour_scale.key(index, base)
   local p = colour_scale.params(index, base)
   if p.gamma then return string.format("g%.2f", p.gamma) end
-  return string.format("r%.2f/%.2f", p.yellow, p.red)
+  return string.format("r%.4f/%.4f", p.yellow, p.red)
+end
+
+---@return integer  drawing step of a wire losing this share of the power it carries
+function colour_scale.share_step(share)
+  return math.max(1, math.min(SHARE_STEPS, math.floor(share / SHARE_STEP + 0.5)))
+end
+
+-- Loss as % of power carried: green, yellow from p.yellow, red from p.red
+function colour_scale.share_look(step, p)
+  p = p or DEFAULTS.share
+  local v = step * SHARE_STEP
+  local y, r = p.yellow, p.red
+  local colour = v < y and mix(GREEN, YELLOW, v / y) or mix(YELLOW, RED, (v - y) / math.max(1e-6, r - y))
+  return colour, 4 + 16 * math.min(1, v / r)
 end
 
 ---@return integer  drawing step of a wire carrying (or losing) w, the busiest vmax
@@ -82,17 +99,18 @@ end
 
 local FLOW = "line-loss-scale"
 
-local function slider_row(flow, name, caption, tooltip, min, max, value, text)
+local function slider_row(flow, name, caption, tooltip, min, max, value, text, step)
   local row = flow.add{type = "flow", direction = "horizontal"}
   row.style.vertical_align = "center"
   row.add{type = "label", caption = caption, tooltip = tooltip}
   local s = row.add{type = "slider", name = name, minimum_value = min, maximum_value = max,
-    value = value, value_step = 0.05, discrete_slider = true, tooltip = tooltip}
+    value = value, value_step = step or 0.05, discrete_slider = true, tooltip = tooltip}
   s.style.width = 120
   row.add{type = "label", name = name .. "-value", caption = text}
 end
 
 local function pct(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end
+local function pct1(v) return string.format("%.1f%%", v * 100) end
 
 ---@param frame LuaGuiElement  the toolkit
 ---@param index uint
@@ -104,10 +122,15 @@ function colour_scale.add_options(frame, index, view, rated, share)
   if flow then flow.clear() else flow = frame.add{type = "flow", name = FLOW, direction = "vertical"} end
   flow.visible = view == "power" or view == "losses"
   if not flow.visible then return end
-  if view == "losses" then
-    local base = share and "share" or "losses"
-    local p = colour_scale.params(index, base)
-    slider_row(flow, "line-loss-scale-" .. base, {"line-loss-scale.gamma"}, {"line-loss-scale.losses-tooltip"},
+  if view == "losses" and share then
+    local p = colour_scale.params(index, "share")
+    slider_row(flow, "line-loss-scale-share-yellow", {"line-loss-scale.yellow"}, {"line-loss-scale.share-yellow-tooltip"},
+      0.001, 0.099, p.yellow, pct1(p.yellow), 0.001)
+    slider_row(flow, "line-loss-scale-share-red", {"line-loss-scale.red"}, {"line-loss-scale.share-red-tooltip"},
+      0.002, 0.1, p.red, pct1(p.red), 0.001)
+  elseif view == "losses" then
+    local p = colour_scale.params(index, "losses")
+    slider_row(flow, "line-loss-scale-losses", {"line-loss-scale.gamma"}, {"line-loss-scale.losses-tooltip"},
       0.2, 1, p.gamma, string.format("%.2f", p.gamma))
   elseif rated then
     local p = colour_scale.params(index, "rated")
@@ -129,7 +152,8 @@ local SLIDERS = {
   ["line-loss-scale-yellow"] = {"rated", "yellow"},
   ["line-loss-scale-red"] = {"rated", "red"},
   ["line-loss-scale-losses"] = {"losses", "gamma"},
-  ["line-loss-scale-share"] = {"share", "gamma"},
+  ["line-loss-scale-share-yellow"] = {"share", "yellow"},
+  ["line-loss-scale-share-red"] = {"share", "red"},
 }
 
 local function mark(index)
@@ -153,10 +177,31 @@ function colour_scale.on_value_changed(event)
   local base, key = which[1], which[2]
   local s = store(index)
   s[base] = s[base] or {}
-  local v = math.floor(element.slider_value * 20 + 0.5) / 20
+  local unit = base == "share" and SHARE_STEP or 0.05
+  local v = math.floor(element.slider_value / unit + 0.5) * unit
   s[base][key] = v
+  local fmt = base == "share" and pct1 or pct
   local label = element.parent[element.name .. "-value"]
-  if label then label.caption = key == "gamma" and string.format("%.2f", v) or pct(v) end
+  if label then label.caption = key == "gamma" and string.format("%.2f", v) or fmt(v) end
+  if base == "share" then
+    -- red always above yellow
+    local p = colour_scale.params(index, "share")
+    local flow = element.parent.parent
+    local function find(name)
+      for _, row in pairs(flow.children) do
+        if row[name] then return row[name] end
+      end
+    end
+    if key == "yellow" and p.red <= v then
+      s.share.red = math.min(0.1, v + SHARE_STEP)
+      local other = find("line-loss-scale-share-red")
+      if other then set_value(other, s.share.red, pct1(s.share.red)) end
+    elseif key == "red" and p.yellow >= v then
+      s.share.yellow = math.max(SHARE_STEP, v - SHARE_STEP)
+      local other = find("line-loss-scale-share-yellow")
+      if other then set_value(other, s.share.yellow, pct1(s.share.yellow)) end
+    end
+  end
   if base == "rated" then
     -- red always above yellow
     local p = colour_scale.params(index, "rated")

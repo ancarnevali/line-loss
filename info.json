@@ -1,6 +1,6 @@
 {
   "name": "line-loss",
-  "version": "0.4.4",
+  "version": "0.4.13",
   "title": "Line loss",
   "author": "Antonio Carnevali",
   "description": "Electric grid power is lost along the wires, depending on distance, pole type and the power carried. DC power flow simulation. Optimise your electric grid!",

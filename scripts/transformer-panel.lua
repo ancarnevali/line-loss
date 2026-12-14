@@ -52,6 +52,7 @@ end
 
 HOVER_OPTION_UP = "line-loss-hover-option-up"
 HOVER_OPTION_DOWN = "line-loss-hover-option-down"
+HOVER_OPTION_RATING = "line-loss-hover-option-rating"
 
 -- Power and percentage, "45kW (12.3%)". Each figure in its own unit, or, with
 -- the per-player setting on, all in the unit of the panel's largest figure
@@ -67,18 +68,33 @@ end
 
 ---@param parts table
 ---@return LocalisedString
-local function core_loss_tooltip(parts, s)
-  local format = ratings.format_power
-  local text = {"", {"line-loss-panel.core-tooltip", string.format("%g", s.no_load * 100), format(parts.rating or 0), format(parts.no_load_burn or 0)}}
-  local up, down = parts.rating_in, parts.rating_out
-  if up and down then
-    text[#text + 1] = "\n"
-    text[#text + 1] = {"line-loss-panel.core-tooltip-rating",
-      {"entity-name." .. up.name}, format(up.w), {"entity-name." .. down.name}, format(down.w), format(parts.rating or 0)}
-  end
-  text[#text + 1] = "\n"
-  text[#text + 1] = {"line-loss-panel.core-tooltip-advice"}
-  return text
+-- Output against the rating, and where efficiency peaks (load loss k·P²/S equals
+-- no-load loss c·S at P = S·sqrt(c/k)): the % text (nil without a rating) and the
+-- sweet spot line for a tooltip (nil if either loss is off)
+local function rated_load(parts, s)
+  local rating = parts.rating or 0
+  local k, c = s.copper or 0, s.no_load or 0
+  local pct = rating > 0 and string.format("%.1f%%", (parts.p_out or 0) / rating * 100) or nil
+  local sweet = (k > 0 and c > 0) and string.format("%.0f%%", math.sqrt(c / k) * 100) or nil
+  return pct, sweet
+end
+
+-- Its own box under the flows: output as % of the rating, the sweet spot in its
+-- tooltip; hidden without a rating
+local function fill_load(frame, parts, s)
+  local box = frame.load
+  if not box then return end
+  box.clear()
+  local pct, sweet = rated_load(parts, s)
+  box.visible = pct ~= nil
+  if not pct then return end
+  box.add{type = "label", caption = {"line-loss-panel.load-title"}, style = "caption_label"}
+  row(box, {"line-loss-panel.load-rated", pct, ratings.format_power(parts.rating)},
+    sweet and {"line-loss-panel.sweet-spot", sweet} or nil)
+end
+
+local function core_loss_tooltip()
+  return {"line-loss-panel.core-tooltip"}
 end
 
 ---@param frame LuaGuiElement
@@ -89,6 +105,7 @@ local function fill(frame, entity, player)
   content.clear()
   local parts = storage.transformers[entity.unit_number]
   if not parts then return end  -- filled by the next refresh once tracked
+  fill_load(frame, parts, storage.settings)
   local format = power
   local s = storage.settings
   local draw, out = parts.p_draw or 0, parts.p_deliv or 0
@@ -179,8 +196,9 @@ local function fill(frame, entity, player)
   end
   local ineff_w, core_w = parts.ineff_burn or 0, parts.no_load_burn or 0
   sub_row(content, {"line-loss-panel.part-ineff-minus", share_and_power(of_input(ineff_w), ineff_w)}, {"line-loss-panel.ineff-tooltip"})
-  sub_row(content, {"line-loss-panel.part-core-minus", share_and_power(of_input(core_w), core_w)}, core_loss_tooltip(parts, s))
+  sub_row(content, {"line-loss-panel.part-core-minus", share_and_power(of_input(core_w), core_w)}, core_loss_tooltip())
   row(content, {"line-loss-panel.output", share_and_power(of_input(out), out)}, {"line-loss-panel.output-tooltip"})
+
   -- Sum of the losses; input - output must give the same (Power Overload's
   -- own efficiency is 1). A per-player setting shows it as a check.
   local lost = line_w + ineff_w + core_w
@@ -263,6 +281,8 @@ local function open_panel(player, entity)
     end
   end
   frame.add{type = "frame", name = "content", style = "inside_shallow_frame_with_padding", direction = "vertical"}
+  local load_box = frame.add{type = "frame", name = "load", style = "inside_shallow_frame_with_padding", direction = "vertical"}
+  load_box.style.top_margin = 8
   fill(frame, entity, player)
   -- Hover information: not part of the refreshed content
   local parts = storage.transformers[entity.unit_number]
@@ -273,6 +293,7 @@ local function open_panel(player, entity)
   box.add{type = "label", caption = {"line-loss-panel.hover-title"}, style = "caption_label", tooltip = {"line-loss-panel.hover-title-tooltip"}}
   box.add{type = "checkbox", name = HOVER_OPTION_UP, state = options.up, caption = {"line-loss-panel.hover-up"}}
   box.add{type = "checkbox", name = HOVER_OPTION_DOWN, state = options.down, caption = {"line-loss-panel.hover-down"}}
+  box.add{type = "checkbox", name = HOVER_OPTION_RATING, state = options.rating, caption = {"line-loss-panel.hover-rating"}}
 end
 
 ---@param event EventData.on_gui_opened
@@ -290,6 +311,7 @@ function transformer_panel_on_checked(event)
   local element = event.element
   if not (element and element.valid) then return end
   local key = element.name == HOVER_OPTION_UP and "up" or element.name == HOVER_OPTION_DOWN and "down"
+    or element.name == HOVER_OPTION_RATING and "rating"
   if not key then return end
   -- the transformer whose panel this is
   local player = game.get_player(event.player_index)

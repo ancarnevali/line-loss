@@ -2,6 +2,7 @@
 --   Drawing: <power drawn from the upstream network>
 --   Loss upstream: <total upstream loss>%       (option, on by default)
 --   Loss downstream: <line loss in the next segment>% (option, off by default)
+--   (option, off by default; 0.4.8): "(X% of rating)" after Drawing, power passed
 -- A segment is the wires between two transformers (or between the generators
 -- and a transformer). The loss values are chosen per transformer, for every
 -- player, in its panel ("Hover information"); they share the second line,
@@ -32,11 +33,11 @@ local function colour_key_of(loss)
 end
 
 -- Per transformer, kept in its storage entry (so it goes with it):
--- hover_up (default on) and hover_down (default off).
+-- hover_up (default on), hover_down and hover_rating (default off).
 ---@param parts table
----@return table  {up = boolean, down = boolean}
+---@return table  {up = boolean, down = boolean, rating = boolean}
 function get_hover_options(parts)
-  return {up = parts.hover_up ~= false, down = parts.hover_down == true}
+  return {up = parts.hover_up ~= false, down = parts.hover_down == true, rating = parts.hover_rating == true}
 end
 
 ---@param unit UnitNumber
@@ -45,7 +46,9 @@ end
 function set_hover_option(unit, key, value)
   local parts = storage.transformers[unit]
   if not parts then return end
-  if key == "up" then parts.hover_up = value else parts.hover_down = value end
+  if key == "up" then parts.hover_up = value
+  elseif key == "down" then parts.hover_down = value
+  else parts.hover_rating = value end
   -- every player hovering it redraws at the next tick
   storage.hover_selected = {}
 end
@@ -108,7 +111,15 @@ local function transformer_info(transformer)
   if options.down then
     add("line-loss.hover-downstream", 1 - get_line_factor(parts))
   end
-  return {"line-loss.drawing-hover", drawing}, line2, key
+  local line1 = {"line-loss.drawing-hover", drawing}
+  if options.rating and (parts.rating or 0) > 0 then
+    -- after Drawing (map text has no line breaks): power passed (its output) against
+    -- its rating, as in the panel's Load box
+    local value = string.format("%.0f%%", (parts.p_out or 0) / parts.rating * 100)
+    line1 = {"", line1, " (", {"line-loss.hover-rating", value}, ")"}
+    key = key .. "|r" .. value
+  end
+  return line1, line2, key
 end
 
 local function destroy(id)

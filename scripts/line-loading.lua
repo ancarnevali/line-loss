@@ -100,6 +100,7 @@ local function look(mode, step, p)
   if mode == "outage" then return OUTAGE_LOOK[step][1], OUTAGE_LOOK[step][2] end
   if step == 0 then return IDLE, 2 end
   if mode == "rated" then return colour_scale.rated_look(step, p) end
+  if mode == "share" then return colour_scale.share_look(step, p) end
   -- green (little) to red (the busiest wire, or the one losing most)
   return colour_scale.relative_look(step)
 end
@@ -383,6 +384,58 @@ local function clear_mode(view)
   view.wires, view.dots, view.labels, view.queue, view.queue_pos = {}, nil, nil, nil, nil
 end
 
+-- Wires drawn over each other: wires on the same straight line whose spans overlap
+-- (poles in a line wired both to the next pole and further on). Per wire key, the
+-- list of keys of its overlap group (2 or more wires); none for wires on their own.
+-- From the wire graph's geometry; kept in storage (st.overlap) and rebuilt when the
+-- wire graph changes, so every peer reorders the same way.
+function line_loss_overlap_groups(st, wires_of, position_of)
+  local rev = storage.wire_graph_rev or 0
+  local cached = st.overlap
+  if cached and cached.rev == rev then return cached.groups end
+  local lines = {}
+  for key, wire in pairs(wires_of()) do
+    local pa, pb = position_of(wire.a), position_of(wire.b)
+    if pa and pb then
+      local dx, dy = pb.x - pa.x, pb.y - pa.y
+      local len = math.sqrt(dx * dx + dy * dy)
+      if len > 0.1 then
+        if dx < -1e-9 or (math.abs(dx) <= 1e-9 and dy < 0) then dx, dy = -dx, -dy end
+        local ux, uy = dx / len, dy / len
+        local line = string.format("%.3f,%.3f,%.1f", ux, uy, pa.x * uy - pa.y * ux)
+        local t1, t2 = pa.x * ux + pa.y * uy, pb.x * ux + pb.y * uy
+        if t1 > t2 then t1, t2 = t2, t1 end
+        local list = lines[line]
+        if not list then list = {}; lines[line] = list end
+        list[#list + 1] = {key = key, t1 = t1, t2 = t2}
+      end
+    end
+  end
+  local groups = {}
+  for _, list in pairs(lines) do
+    if #list > 1 then
+      table.sort(list, function(x, y) if x.t1 ~= y.t1 then return x.t1 < y.t1 end return x.key < y.key end)
+      local group, reach = {list[1].key}, list[1].t2
+      local function close()
+        if #group > 1 then for _, k in ipairs(group) do groups[k] = group end end
+      end
+      for i = 2, #list do
+        local w = list[i]
+        if w.t1 < reach - 0.5 then           -- overlaps the group by more than half a tile
+          group[#group + 1] = w.key
+          if w.t2 > reach then reach = w.t2 end
+        else
+          close()
+          group, reach = {w.key}, w.t2
+        end
+      end
+      close()
+    end
+  end
+  st.overlap = {rev = rev, groups = groups}
+  return groups
+end
+
 local function draw_mode(mode, view, players, loads, wanted, vmax, tick)
   local players_key = table.concat(players, ",")
   local seen, queue = {}, {}
@@ -432,6 +485,9 @@ local function draw_mode(mode, view, players, loads, wanted, vmax, tick)
     end
     return source_colour(unit)
   end
+  -- steps ranked by severity (not the networks or focus drawings): where wires lie
+  -- over each other, the worse one is drawn on top
+  local ranked, touched = not (networks or focus), {}
   for key, wire in pairs(wanted) do
     local entry = loads[key]
     local w = entry and entry.w or 0
@@ -459,8 +515,9 @@ local function draw_mode(mode, view, players, loads, wanted, vmax, tick)
         if lost > 0 and lost_max > 0 then step = colour_scale.power_step(lost, lost_max, p) end
       elseif base == "share" then
         -- share of the wire's power lost on it, relative to the highest share on the surface
-        local share, share_max = (entry.lost or 0) / (entry.f or w), entry.share_max or 0
-        if share > 0 and share_max > 0 then step = colour_scale.power_step(share, share_max, p) end
+        -- share of the wire's power lost on it, against the player's yellow / red limits
+        local share = (entry.lost or 0) / (entry.f or w)
+        if share > 0 then step = colour_scale.share_step(share) end
       else
         local rating = wire_rating(wire.a, wire.b)
         if rating and rating > 0 then
@@ -474,10 +531,12 @@ local function draw_mode(mode, view, players, loads, wanted, vmax, tick)
         if old.step ~= step or recolour then
           old.obj.color, old.obj.width = look(base, step, p)
           old.step = step
+          if ranked then touched[key] = true end
         end
         if view.players_key ~= players_key then old.obj.players = players end
       else
         queue[#queue + 1] = {key = key, a = wire.a, b = wire.b, step = step}
+        if ranked then touched[key] = true end
       end
       seen[key] = true
     end
@@ -517,6 +576,22 @@ local function draw_mode(mode, view, players, loads, wanted, vmax, tick)
       end
     end
   end
+  if ranked and next(touched) then
+    -- overlap groups with a new or changed wire: brought to the front in rising
+    -- step order (after the new wires are drawn: the end of the queue)
+    local groups = line_loss_overlap_groups(state(), all_wires, function(unit)
+      local e = entity_of(unit)
+      return e and e.position
+    end)
+    local done = {}
+    for key in pairs(touched) do
+      local group = groups[key]
+      if group and not done[group] then
+        done[group] = true
+        queue[#queue + 1] = {front = group}
+      end
+    end
+  end
   view.queue, view.queue_pos, view.players_key = queue, 1, players_key
 end
 
@@ -527,7 +602,20 @@ local function draw_queued(mode, view, budget)
   while budget > 0 and pos <= #queue do
     local item = queue[pos]
     pos = pos + 1
-    if item.dot then
+    if item.front then
+      local list = {}
+      for _, key in ipairs(item.front) do
+        local wire = view.wires[key]
+        if wire and wire.obj and wire.obj.valid then list[#list + 1] = {key = key, wire = wire} end
+      end
+      table.sort(list, function(x, y)
+        local sx, sy = tonumber(x.wire.step) or 0, tonumber(y.wire.step) or 0
+        if sx ~= sy then return sx < sy end
+        return x.key < y.key
+      end)
+      for _, it in ipairs(list) do pcall(function() it.wire.obj.bring_to_front() end) end
+      budget = budget - #list
+    elseif item.dot then
       local e = entity_of(item.dot)
       view.dots = view.dots or {}
       if e and e.valid and not view.dots[item.dot] then
@@ -673,7 +761,12 @@ local function redraw(tick)
   end
   st.pole_load = pole_load
   if local_overload() then
-    build_check_lists(st)
+    -- (built at the solve's hand-off already, unless the solve is older)
+    local ktick = storage.kirchhoff and storage.kirchhoff.tick
+    if not st.check or st.check_tick ~= ktick then
+      build_check_lists(st)
+      st.check_tick = ktick
+    end
     overload_warnings(st)
   end
   if not any then return end
@@ -853,6 +946,10 @@ function line_loss_after_solve()
   end
   st.pole_load = pole_load
   build_check_lists(st)
+  st.check_tick = storage.kirchhoff and storage.kirchhoff.tick
+  -- (inside a tip's simulation, only the scenes about overloads destroy poles)
+  local tips = storage.ll_tips
+  if tips and (not tips.overload or (tips.arm_t and tips.t < tips.arm_t)) then return end
   if (storage.settings.pole_overload or "destroy") == "destroy" then destroy_overloaded(st) end
 end
 
@@ -875,12 +972,7 @@ local function check_overload(st, kind, delay)
       local rating = line_loss_pole_rating(pole)
       local w = st.pole_load[unit] or 0
       if rating and w > rating * 1.01 then
-        if mode == "destroy" then
-          alert(pole, w)
-          list[i] = list[#list]
-          list[#list] = nil
-          pole.die()
-        elseif mode == "fire" and kind ~= "fuse" then
+        if mode == "fire" and kind ~= "fuse" then
           if (w / rating + 0.01) * math.random() > 1 then
             pole.surface.create_entity{name = "fire-flame", position = pole.position}
           end
@@ -1134,7 +1226,7 @@ local function update_highlight(st, player, tick)
       or not panel["line-loss-scale"] then       -- (before 0.3.4: no colour scale)
     -- a panel left open by an older version, or the player changed surface or view
     panel.destroy()
-    panel = feeders_panel(player)
+    feeders_panel(player)
   end
   local shown = st.highlight[index]
   if not toolkit_tick(index, "feeders") then
@@ -1782,14 +1874,4 @@ function outage_tick(tick)
     end
   end
   if not any and storage.outage and next(storage.outage) then storage.outage = {} end
-end
-
--- (tests) the whole outage computation at once
-function line_loss_outage_compute(index, pole)
-  outage_start(index, pole)
-  local o = storage.outage[index]
-  while not o.done do
-    if outage_cg(o, 1e9) then outage_finish(index, o) end
-  end
-  return o
 end
